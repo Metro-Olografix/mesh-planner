@@ -17,4 +17,6 @@ class NodeEvent(Base):
     node_id = Column(String, nullable=True)
     node_name = Column(String, nullable=False)
     by = Column(String, nullable=False)
+    # OAuth subject allowed to see the event (draft nodes); NULL = everyone
+    visible_to = Column(String, nullable=True)
     timestamp = Column(DateTime, nullable=False, default=datetime.utcnow)
