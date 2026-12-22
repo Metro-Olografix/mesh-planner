@@ -255,6 +255,19 @@ watch(
   { deep: true },
 )
 
+// Drop everything tied to a node that was deleted or became someone else's draft
+watch(
+  () => nodesStore.nodes.map(n => n.id),
+  (ids, oldIds) => {
+    const current = new Set(ids)
+    for (const id of oldIds.filter(id => !current.has(id))) {
+      if (selectedNodeId.value === id) selectedNodeId.value = null
+      if (visibleCoverage.value.has(id)) toggleCoverage(id)
+      uiStore.removeJob(id)
+    }
+  },
+)
+
 // Force privacy mode on for unauthenticated users in public-access mode
 watch(
   () => authStore.isReadOnly,
@@ -312,6 +325,8 @@ async function startSSE() {
   const token = await getAccessToken()
   const url = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events'
   evtSource = new EventSource(url)
+  // Events sent while disconnected are lost, so catch up on every (re)connection
+  evtSource.onopen = () => { nodesStore.fetchNodes().catch(() => {}) }
   evtSource.onmessage = (e) => {
     try {
       const { type, data } = JSON.parse(e.data)

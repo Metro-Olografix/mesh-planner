@@ -1,0 +1,10 @@
+# Keep in sync with "overrides" in package.json, which only npm reads
+overrides:
+  # Only pulled in by georaster > worker-loader, unused by the published bundle
+  webpack: ^5.105.0
+
+# None of these install scripts is needed for the build
+ignoredBuiltDependencies:
+  - es5-ext
+  - esbuild
+  - vue-demi
