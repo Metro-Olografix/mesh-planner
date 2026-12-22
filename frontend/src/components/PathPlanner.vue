@@ -181,6 +181,7 @@ const destId = ref('')
 const result = ref<PathResult | null>(null)
 const loading = ref(false)
 const pathComputedAt = ref(0)
+let lastRequest = 0
 
 const allStatuses: NodeStatus[] = ['deployed', 'planned', 'draft']
 const includedStatuses = ref<NodeStatus[]>(['deployed', 'planned'])
@@ -189,15 +190,22 @@ function swap() {
   const tmp = sourceId.value
   sourceId.value = destId.value
   destId.value = tmp
+  resetResult()
+}
+
+/** Clear the result here and on the map, and ignore a response still pending. */
+function resetResult() {
+  lastRequest++
+  loading.value = false
   result.value = null
+  pathComputedAt.value = 0
+  emit('pathFound', null)
 }
 
 function clearResult() {
-  result.value = null
+  resetResult()
   sourceId.value = ''
   destId.value = ''
-  pathComputedAt.value = 0
-  emit('pathFound', null)
 }
 
 // Forget nodes that were deleted or became someone else's draft
@@ -206,13 +214,12 @@ watch(
   (ids, oldIds) => {
     const current = new Set(ids)
     const removed = new Set(oldIds.filter(id => !current.has(id)))
+    if (removed.has(sourceId.value) || removed.has(destId.value) ||
+        result.value?.hops.some(h => h.node_id && removed.has(h.node_id))) {
+      resetResult()
+    }
     if (removed.has(sourceId.value)) sourceId.value = ''
     if (removed.has(destId.value)) destId.value = ''
-    if (result.value?.hops.some(h => h.node_id && removed.has(h.node_id))) {
-      result.value = null
-      pathComputedAt.value = 0
-      emit('pathFound', null)
-    }
   },
 )
 
@@ -224,8 +231,11 @@ function snrClass(snr: number): string {
 
 async function findPath() {
   if (!sourceId.value || !destId.value) return
+  resetResult()
+  const request = lastRequest
+  const [source, dest] = [sourceId.value, destId.value]
+  const isSuperseded = () => request !== lastRequest || source !== sourceId.value || dest !== destId.value
   loading.value = true
-  result.value = null
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     const token = authStore.accessToken
@@ -234,20 +244,27 @@ async function findPath() {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        source_node_id: sourceId.value,
-        destination_node_id: destId.value,
+        source_node_id: source,
+        destination_node_id: dest,
         exclude_statuses: allStatuses.filter(s => !includedStatuses.value.includes(s)),
       }),
     })
     if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
-    result.value = await res.json()
+    const path: PathResult = await res.json()
+    if (isSuperseded()) return
+    const listed = new Set(nodesStore.nodes.map(n => n.id))
+    if (path.hops.some(h => h.node_id && !listed.has(h.node_id))) {
+      throw new Error('A node of this path is no longer available')
+    }
+    result.value = path
     pathComputedAt.value = Date.now()
     emit('pathFound', result.value)
   } catch (e) {
+    if (isSuperseded()) return
     console.error(e)
     uiStore.showToast(t('path.messages.find_failed'), 'danger')
   } finally {
-    loading.value = false
+    if (request === lastRequest) loading.value = false
   }
 }
 
