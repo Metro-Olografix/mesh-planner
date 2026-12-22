@@ -16,6 +16,7 @@ import 'leaflet/dist/leaflet.css'
 import GeoRasterLayer from 'georaster-layer-for-leaflet'
 import parseGeoraster from 'georaster'
 import type { HopInfo, MeshNode, PathResult } from '../types'
+import { getAccessToken } from '../auth'
 import { useAuthStore } from '../stores/auth'
 import { useUIStore } from '../stores/ui'
 import { formatCoord, fuzzCoords, offsetsRevision } from '../utils/privacy'
@@ -131,13 +132,14 @@ watch(() => uiStore.privacyMode, (on) => { if (on) hideRealCenter() })
 
 /** Position to draw on the map: fuzzed in privacy mode. */
 function displayPos(lat: number, lon: number, id: string): L.LatLngTuple {
-  // Locked means public mode, where the server has already fuzzed the coordinates
-  if (!uiStore.privacyMode || uiStore.privacyLocked) return [lat, lon]
+  if (!uiStore.privacyMode) return [lat, lon]
   const pos = fuzzCoords(lat, lon, id)
   return [pos.lat, pos.lon]
 }
 
-function nodePos(node: MeshNode) {
+function nodePos(node: MeshNode): L.LatLngTuple {
+  // Guests get no created_by, and coordinates already fuzzed by the server
+  if (node.created_by === undefined) return [node.lat, node.lon]
   return displayPos(node.lat, node.lon, node.id)
 }
 
@@ -244,7 +246,7 @@ async function loadRaster(id: string) {
   const isSuperseded = () => loads.get(id) !== load
   loadingIds.value.add(id)
   try {
-    const token = authStore.accessToken
+    const token = await getAccessToken()
     const res = await fetch(`/api/coverage/${id}/geotiff`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
@@ -325,12 +327,13 @@ function fitNodes() {
   if (!map || props.nodes.length === 0) return
   const bounds = L.latLngBounds(props.nodes.map(nodePos))
   map.once('moveend', () => { fittedView = { center: map.getCenter(), zoom: map.getZoom() } })
-  map.fitBounds(bounds, { padding: [40, 40], maxZoom: 14 })
+  // Not animated, or a node selected meanwhile would be recorded as the fitted view
+  map.fitBounds(bounds, { padding: [40, 40], maxZoom: 14, animate: false })
 }
 
 /** When privacy is switched on, don't leave the view centred on real positions. */
 function hideRealCenter() {
-  if (!map || uiStore.privacyLocked) return
+  if (!map) return
   if (fittedView && map.getZoom() === fittedView.zoom && map.getCenter().equals(fittedView.center)) {
     fitNodes()
     return

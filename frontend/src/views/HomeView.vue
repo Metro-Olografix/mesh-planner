@@ -268,7 +268,7 @@ watch(
     const current = new Set(ids)
     for (const id of oldIds.filter(id => !current.has(id))) {
       if (selectedNodeId.value === id) selectedNodeId.value = null
-      if (visibleCoverage.value.has(id)) toggleCoverage(id)
+      hideCoverage(id)
       uiStore.removeJob(id)
     }
   },
@@ -279,7 +279,22 @@ watch(
   () => nodesStore.nodes
     .filter(n => visibleCoverage.value.has(n.id) && !['completed', 'processing'].includes(n.coverage_status ?? ''))
     .map(n => n.id),
-  (ids) => ids.forEach(toggleCoverage),
+  (ids) => ids.forEach(hideCoverage),
+)
+
+// Also while a run is active: its status says nothing about the raster on the map
+const RASTER_FIELDS = [
+  'lat', 'lon', 'height_m', 'hardware_id', 'antenna_gain_dbi', 'sim_radius_km', 'environment', 'high_resolution',
+] as const
+watch(
+  () => new Map(nodesStore.nodes
+    .filter(n => visibleCoverage.value.has(n.id))
+    .map(n => [n.id, JSON.stringify(RASTER_FIELDS.map(field => n[field]))])),
+  (params, oldParams) => {
+    for (const [id, value] of params) {
+      if (oldParams.has(id) && oldParams.get(id) !== value) hideCoverage(id)
+    }
+  },
 )
 
 // Force privacy mode on for unauthenticated users in public-access mode
@@ -296,8 +311,27 @@ watch(
   { immediate: true },
 )
 
-onMounted(async () => {
-  await Promise.all([nodesStore.fetchNodes(), nodesStore.fetchHardware()])
+// The session expired while the page was open: continue as a guest
+watch(
+  () => authStore.isReadOnly,
+  (readOnly) => {
+    if (!readOnly || stopped) return
+    // Guests can't have these, and they show exact positions
+    visibleCoverage.value = new Set()
+    pathPlannerRef.value?.resetResult()
+    startSSE()
+    refreshNodes()
+  },
+)
+
+onMounted(() => {
+  // Independent of each other, so that one failing doesn't hold back the rest
+  retry(() => nodesStore.fetchHardware(), () => stopped)
+  refreshNodes().then(restorePendingPosition)
+  loadActivity().then(startSSE)
+})
+
+function restorePendingPosition() {
   // Restore position the user picked before the login redirect
   const raw = sessionStorage.getItem(PENDING_POSITION_KEY)
   if (raw && authStore.isAuthenticated) {
@@ -310,10 +344,14 @@ onMounted(async () => {
     } catch {}
     sessionStorage.removeItem(PENDING_POSITION_KEY)
   }
-  // Load persisted activity history before opening the SSE stream
+}
+
+/** Load persisted activity history, before opening the SSE stream. */
+async function loadActivity() {
   try {
     const token = await getAccessToken()
     const res = await fetch('/api/events/recent', {
+      signal: AbortSignal.timeout(10_000),
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
     if (res.ok) {
@@ -328,8 +366,7 @@ onMounted(async () => {
       }
     }
   } catch {}
-  startSSE()
-})
+}
 
 // ── SSE ──────────────────────────────────────────────────────────────────────
 
@@ -338,19 +375,45 @@ let evtSource: EventSource | null = null
 let retryTimer: ReturnType<typeof setTimeout> | undefined
 let retryDelay = 1000
 let streamId = 0        // identifies the latest start, to cancel one still waiting for the token
-let unmounted = false
+let listRefreshId = 0   // identifies the latest list refresh, to cancel the retries of older ones
+let stopped = false     // logged out or unmounted
 
-function stopSSE() {
+/** Run a request until it succeeds or is cancelled, waiting longer after each failure. */
+async function retry(request: () => Promise<unknown>, isCancelled: () => boolean) {
+  for (let delay = 1000; !isCancelled(); delay = Math.min(delay * 2, MAX_RETRY_DELAY)) {
+    try {
+      await request()
+      return
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, delay))
+    }
+  }
+}
+
+function refreshNodes() {
+  const id = ++listRefreshId
+  return retry(() => nodesStore.fetchNodes(), () => id !== listRefreshId)
+}
+
+function closeSSE() {
   streamId++
   clearTimeout(retryTimer)
+  // Its replacement refreshes the list on open. Without a stream, keep the initial load going.
+  if (evtSource) listRefreshId++
   evtSource?.close()
   evtSource = null
 }
 
+function stopSSE() {
+  stopped = true
+  listRefreshId++
+  closeSSE()
+}
+
 /** Open the event stream with the current token, replacing any existing one. */
 async function startSSE() {
-  stopSSE()
-  if (unmounted) return
+  closeSSE()
+  if (stopped) return
   const id = streamId
   const token = await getAccessToken()
   if (id !== streamId) return
@@ -359,12 +422,12 @@ async function startSSE() {
   // Events sent while disconnected are lost, so catch up on every (re)connection
   source.onopen = () => {
     retryDelay = 1000
-    nodesStore.fetchNodes().catch(() => {})
+    refreshNodes()
   }
   source.onerror = () => {
     // The browser retries lost connections by itself, but gives up if the server refuses
     if (source !== evtSource || source.readyState !== EventSource.CLOSED) return
-    clearTimeout(retryTimer)
+    evtSource = null
     retryTimer = setTimeout(startSSE, retryDelay)
     retryDelay = Math.min(retryDelay * 2, MAX_RETRY_DELAY)
   }
@@ -383,10 +446,15 @@ async function startSSE() {
 }
 
 // The token is part of the stream's URL, so a renewed one needs a new stream
-const unsubscribeAuth = [onUserLoaded(() => { startSSE() }), onUserUnloaded(stopSSE)]
+const unsubscribeAuth = [
+  onUserLoaded(() => {
+    stopped = false
+    startSSE()
+  }),
+  onUserUnloaded(stopSSE),
+]
 
 onUnmounted(() => {
-  unmounted = true
   unsubscribeAuth.forEach(unsubscribe => unsubscribe())
   stopSSE()
 })
@@ -403,6 +471,10 @@ function toggleCoverage(id: string) {
   }
   // force reactivity
   visibleCoverage.value = new Set(visibleCoverage.value)
+}
+
+function hideCoverage(id: string) {
+  if (visibleCoverage.value.has(id)) toggleCoverage(id)
 }
 
 function onNodeSelect(id: string) {

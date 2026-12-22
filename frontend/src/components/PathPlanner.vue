@@ -156,7 +156,7 @@ import { ref, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { NodeStatus, PathResult } from '../types'
 import { useNodesStore } from '../stores/nodes'
-import { useAuthStore } from '../stores/auth'
+import { getAccessToken } from '../auth'
 import { useUIStore } from '../stores/ui'
 import { formatCoord } from '../utils/privacy'
 
@@ -172,7 +172,6 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const nodesStore = useNodesStore()
-const authStore = useAuthStore()
 const uiStore = useUIStore()
 const selectableNodes = computed(() => nodesStore.nodes)
 
@@ -238,7 +237,7 @@ async function findPath() {
   loading.value = true
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-    const token = authStore.accessToken
+    const token = await getAccessToken()
     if (token) headers['Authorization'] = `Bearer ${token}`
     const res = await fetch('/api/path/find', {
       method: 'POST',
@@ -272,6 +271,7 @@ async function findPath() {
 defineExpose({
   onMapClick: (_lat: number, _lon: number) => {},
   isPicking: () => false,
+  resetResult,
   pathComputedAt,
 })
 </script>
