@@ -3,7 +3,7 @@ import logging
 from fastapi import APIRouter, BackgroundTasks, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload
 
 from app.access import accessible_nodes_clause
 from app.auth import get_current_user
@@ -40,10 +40,11 @@ async def find_path(
     user: dict = Depends(get_current_user),
 ):
     # Planned nodes can also be used in simulations; other users' drafts cannot
+    # Loaded in one statement, so that each raster matches its node's parameters
     result = await db.execute(
         select(Node)
         .where(accessible_nodes_clause(user["sub"]))
-        .options(selectinload(Node.hardware), selectinload(Node.coverage))
+        .options(joinedload(Node.hardware), joinedload(Node.coverage))
     )
     nodes = result.scalars().all()
 

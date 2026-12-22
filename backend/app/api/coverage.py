@@ -12,7 +12,7 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy import ColumnElement, select, update
 
 from app.access import accessible_nodes_clause, can_access_node, event_audience
@@ -41,16 +41,18 @@ _splat = Splat(
 #   claim    status=processing, invalidated=False, task_id=<new token>
 #   finish   status=completed or failed, task_id=None
 # A newer claim replaces the token, which makes any older run void. If the node was
-# edited while a run was computing, its result is discarded: failed + invalidated.
+# edited or invalidated while a run was computing, its result is discarded:
+# failed + invalidated.
 # Every change to the row is made while holding a lock on the node row (always
 # node first, then cache), and no lock or connection is held while a run computes.
 
 
 async def _load_node(db: AsyncSession, node_id: UUID) -> Node | None:
+    # One statement, so that the node and its raster come from the same snapshot
     result = await db.execute(
         select(Node)
         .where(Node.id == node_id)
-        .options(selectinload(Node.hardware), selectinload(Node.coverage))
+        .options(joinedload(Node.hardware), joinedload(Node.coverage))
     )
     return result.scalar_one_or_none()
 
@@ -233,9 +235,10 @@ async def _store_result(
         if cache is None or cache.task_id != token:
             logger.info("Coverage run for node %s was superseded", node_id)
             return
-        changed = _raster_params(node) != params
+        # The claim cleared invalidated, so if it is set, that happened during the run
+        changed = cache.invalidated or _raster_params(node) != params
         if changed and geotiff is not None:
-            logger.info("Node %s was edited, coverage result discarded", node_id)
+            logger.info("Node %s changed, coverage result discarded", node_id)
             geotiff = None
         cache.geotiff = geotiff
         if geotiff is None:

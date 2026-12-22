@@ -288,7 +288,6 @@ async def test_rename_with_all_fields_sent_keeps_coverage(
         {"antenna_gain_dbi": None},
         {"sim_radius_km": 11},
         {"environment": "urban"},
-        {"lora_preset": "LONG_FAST"},
         {"high_resolution": False},
     ],
     ids=lambda change: next(iter(change)),
@@ -300,6 +299,16 @@ async def test_real_rf_change_invalidates_coverage(
     await add_coverage(node_id, status)
     resp = await client.patch(f"/api/nodes/{node_id}", json=change)
     assert resp.json()["coverage_status"] == "invalidated"
+
+
+async def test_lora_preset_keeps_coverage(client, create, add_coverage):
+    node_id = await create()
+    await add_coverage(node_id, "completed")
+    resp = await client.patch(
+        f"/api/nodes/{node_id}", json={"lora_preset": "LONG_FAST"}
+    )
+    assert resp.json()["lora_preset"] == "LONG_FAST"
+    assert resp.json()["coverage_status"] == "completed"
 
 
 async def test_geotiff_is_never_loaded(client, create, session_factory):

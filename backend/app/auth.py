@@ -75,8 +75,21 @@ async def _get_discovery() -> dict:
     return _discovery_cache
 
 
+def _can_verify_rs256(jwk: dict) -> bool:
+    """A JWKS may also publish encryption keys and keys of other types."""
+    return (
+        jwk.get("kty") == "RSA"
+        and jwk.get("use") in (None, "sig")
+        and jwk.get("alg") in (None, "RS256")
+        and "verify" in (jwk.get("key_ops") or ["verify"])
+    )
+
+
 async def _fetch_jwks() -> dict:
-    """Download the JWKS. Raises, without caching anything, if it is unusable."""
+    """
+    Download the JWKS and return its RS256 verification keys. Raises, without
+    caching anything, if there are none.
+    """
     discovery = await _get_discovery()
     jwks_uri = discovery["jwks_uri"]
     logger.info("Fetching JWKS from %s", jwks_uri)
@@ -84,8 +97,9 @@ async def _fetch_jwks() -> dict:
         async with httpx.AsyncClient(timeout=10.0) as client:
             jwks_resp = await client.get(jwks_uri)
             jwks_resp.raise_for_status()
-            jwks = jwks_resp.json()
-        PyJWKSet.from_dict(jwks)
+            keys = jwks_resp.json()["keys"]
+        jwks = {"keys": [key for key in keys if _can_verify_rs256(key)]}
+        PyJWKSet.from_dict(jwks)  # raises if no key is usable
         logger.info("JWKS fetched (%d keys)", len(jwks["keys"]))
     except Exception as exc:
         logger.error("Failed to fetch JWKS from %s: %s", jwks_uri, exc)
@@ -201,17 +215,11 @@ async def validate_token(token: str) -> dict[str, Any]:
         if kid:
             if kid not in {key.key_id for key in jwks_set.keys}:
                 jwks_set = PyJWKSet.from_dict(await _refetch_jwks(jwks_dict))
-            candidates = [key for key in jwks_set.keys if key.key_id == kid]
-        else:
-            candidates = [
-                key for key in jwks_set.keys if key.public_key_use in (None, "sig")
-            ]
-        # The JWKS may also publish keys of other types, unusable for RS256
         signing_key = next(
-            (key.key for key in candidates if key.key_type == "RSA"), None
+            (key.key for key in jwks_set.keys if not kid or key.key_id == kid), None
         )
         if signing_key is None:
-            raise InvalidTokenError(f"no RSA signing key for kid={kid}")
+            raise InvalidTokenError(f"no RS256 signing key for kid={kid}")
 
         decode_options: dict[str, Any] = {}
         decode_kwargs: dict[str, Any] = {

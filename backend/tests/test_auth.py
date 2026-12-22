@@ -132,6 +132,7 @@ BAD_JWKS = pytest.mark.parametrize(
         httpx.Response(503),
         httpx.Response(200, content=b"not json"),
         httpx.Response(200, json={"keys": []}),
+        httpx.Response(200, json={"keys": [{"kty": "EC", "kid": "ec"}]}),
         httpx.Response(200, json=["unexpected"]),
     ],
 )
@@ -217,9 +218,25 @@ async def test_token_without_kid_uses_the_first_rsa_signing_key(provider):
     assert (await auth.validate_token(token(None)))["sub"] == "alice"
 
 
-async def test_token_without_kid_is_rejected_if_no_key_fits(provider):
+async def test_no_signing_key_at_all_is_503(provider):
     publish_mixed_keys(provider, with_signing_key=False)
-    await assert_rejected(token(None))
+    with pytest.raises(HTTPException) as exc:
+        await auth.validate_token(token(None))
+    assert exc.value.status_code == 503
+
+
+@pytest.mark.parametrize(
+    "marks", [{"use": "enc"}, {"alg": "RSA-OAEP"}, {"key_ops": ["encrypt"]}]
+)
+async def test_kid_of_an_rsa_key_for_another_purpose_is_rejected(provider, marks):
+    provider.publish("new", "old")
+    keys = provider.response.json()["keys"]
+    del keys[0]["use"]
+    keys[0].pop("key_ops", None)
+    keys[0].update(marks)
+    provider.response = httpx.Response(200, json={"keys": keys})
+    await assert_rejected(token("new", "new"))
+    assert (await auth.validate_token(token("old")))["sub"] == "alice"
 
 
 @pytest.mark.parametrize("sub", [None, "", 5])

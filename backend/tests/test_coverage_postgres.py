@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 import pytest
 import pytest_asyncio
 from fastapi.responses import StreamingResponse
-from sqlalchemy import make_url, select, text
+from sqlalchemy import event, make_url, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import selectinload
 
@@ -158,6 +158,39 @@ async def test_edit_committed_while_finishing_is_noticed(
     (cache,) = await _caches(session_factory)
     assert (cache.status, cache.invalidated, cache.geotiff) == ("failed", True, None)
     assert broadcasts == [("failed", None)]
+
+
+@pytest.mark.asyncio
+async def test_invalidation_during_a_run_is_kept(
+    engine, session_factory, client, splat_stub, broadcasts, node_id
+):
+    async def change(_db, node):
+        node.coverage.invalidated = True
+
+    await _change_while_finishing(
+        engine, session_factory, client, splat_stub, node_id, change
+    )
+    (cache,) = await _caches(session_factory)
+    assert (cache.status, cache.invalidated, cache.geotiff) == ("failed", True, None)
+
+
+@pytest.mark.asyncio
+async def test_node_and_raster_are_read_in_one_statement(
+    engine, session_factory, client, node_id
+):
+    statements = []
+
+    def record(_conn, _cursor, statement, *_args):
+        if "coverage_cache" in statement:
+            statements.append(statement)
+
+    await client.post(f"/api/coverage/{node_id}/compute")
+    event.listen(engine.sync_engine, "before_cursor_execute", record)
+    assert (await client.get(f"/api/coverage/{node_id}/geotiff")).status_code == 200
+    path = {"source_node_id": str(node_id), "destination_node_id": str(uuid4())}
+    assert (await client.post("/api/path/find", json=path)).status_code == 200
+    assert len(statements) == 2
+    assert all("FROM nodes" in s for s in statements)
 
 
 @pytest.mark.asyncio

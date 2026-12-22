@@ -22,7 +22,8 @@ from app.utils.privacy import fuzz_coords
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/nodes", tags=["nodes"])
 
-# Fields that invalidate the coverage cache when changed
+# Fields that invalidate the coverage cache when changed. lora_preset is not one:
+# it only matters for the SNR, which the pathfinder computes on each request.
 _RF_FIELDS = {
     "lat",
     "lon",
@@ -31,7 +32,6 @@ _RF_FIELDS = {
     "antenna_gain_dbi",
     "sim_radius_km",
     "environment",
-    "lora_preset",
     "high_resolution",
 }
 
