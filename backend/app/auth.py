@@ -6,6 +6,7 @@ Tokens are standard RS256-signed JWTs. Works with any OIDC-compliant provider
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -23,6 +24,9 @@ _optional_security = HTTPBearer(auto_error=False)
 
 _discovery_cache: dict | None = None
 _jwks_cache: dict | None = None
+# time.monotonic() of the last refetch attempt caused by an unknown kid
+_jwks_refetched_at: float | None = None
+_JWKS_REFETCH_COOLDOWN_S = 60.0
 # Cache display names by sub so we only hit UserInfo once per process lifetime
 _display_name_cache: dict[str, str] = {}
 
@@ -66,6 +70,24 @@ async def _get_discovery() -> dict:
     return _discovery_cache
 
 
+async def _fetch_jwks() -> dict:
+    """Download the JWKS. Raises, without caching anything, if it is unusable."""
+    discovery = await _get_discovery()
+    jwks_uri = discovery["jwks_uri"]
+    logger.info("Fetching JWKS from %s", jwks_uri)
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            jwks_resp = await client.get(jwks_uri)
+            jwks_resp.raise_for_status()
+            jwks = jwks_resp.json()
+        PyJWKSet.from_dict(jwks)
+        logger.info("JWKS fetched (%d keys)", len(jwks["keys"]))
+    except Exception as exc:
+        logger.error("Failed to fetch JWKS from %s: %s", jwks_uri, exc)
+        raise
+    return jwks
+
+
 async def _get_jwks() -> dict:
     global _jwks_cache
     if _jwks_cache is not None:
@@ -73,22 +95,33 @@ async def _get_jwks() -> dict:
     async with _jwks_lock:
         if _jwks_cache is not None:
             return _jwks_cache
-        discovery = await _get_discovery()
-        jwks_uri = discovery["jwks_uri"]
-        logger.info("Fetching JWKS from %s", jwks_uri)
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                jwks_resp = await client.get(jwks_uri)
-                jwks_resp.raise_for_status()
-                _jwks_cache = jwks_resp.json()
-            logger.info(
-                "JWKS fetched and cached (%d keys)",
-                len(_jwks_cache.get("keys", [])),
-            )
-        except Exception as exc:
-            logger.error("Failed to fetch JWKS from %s: %s", jwks_uri, exc)
-            raise
+        _jwks_cache = await _fetch_jwks()
     return _jwks_cache
+
+
+async def _refetch_jwks(stale: dict) -> dict:
+    """
+    Refetch the JWKS after a kid was not found in stale (signing key rotation).
+    Runs at most once per cooldown, successful or not, so that tokens with random
+    kids cannot flood the provider. Returns the old keys if nothing was fetched.
+    """
+    global _jwks_cache, _jwks_refetched_at
+    async with _jwks_lock:
+        if _jwks_cache is not None and _jwks_cache is not stale:
+            return _jwks_cache  # a concurrent request already refetched
+        now = time.monotonic()
+        if (
+            _jwks_refetched_at is not None
+            and now - _jwks_refetched_at < _JWKS_REFETCH_COOLDOWN_S
+        ):
+            return stale
+        _jwks_refetched_at = now
+        try:
+            _jwks_cache = await _fetch_jwks()
+        except Exception as exc:
+            logger.warning("JWKS refetch failed, keeping the old keys: %s", exc)
+            return stale
+        return _jwks_cache
 
 
 async def get_display_name(token: str, payload: dict) -> str:
@@ -152,6 +185,8 @@ async def validate_token(token: str) -> dict[str, Any]:
         unverified_header = jwt.get_unverified_header(token)
         kid = unverified_header.get("kid")
         if kid:
+            if kid not in {key.key_id for key in jwks_set.keys}:
+                jwks_set = PyJWKSet.from_dict(await _refetch_jwks(jwks_dict))
             try:
                 signing_key = jwks_set[kid].key
             except KeyError:
