@@ -18,31 +18,24 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     op.add_column("node_events", sa.Column("visible_to", sa.String(), nullable=True))
-    # Backfill. '' quarantines an event: no user has an empty subject. Statuses are
-    # compared as text because 0002 may have added the 'draft' enum value in this
-    # same transaction, where PG forbids using it.
+    # Backfill. Statuses are compared as text because 0002 may have added the
+    # 'draft' enum value in this same transaction, where PG forbids using it.
 
-    # Nodes that are drafts now: private to the creator. Events of other existing
-    # nodes stay public (NULL).
+    # Nodes that are drafts now: private to the creator.
     op.execute(
         "UPDATE node_events SET visible_to = nodes.created_by FROM nodes "
         "WHERE node_events.node_id = CAST(nodes.id AS VARCHAR) "
         "AND CAST(nodes.status AS VARCHAR) = 'draft'"
     )
-    # Deleted nodes: they may have been drafts, which can no longer be known.
+    # Events do not record whether the node was a draft at the time, so keep one
+    # public (NULL) only if it shows nothing but the current name of a shared node.
+    # Quarantine the rest with '', which matches no user: old names, deleted nodes,
+    # and creation events, which used to store the literal 'None' as node_id.
     op.execute(
-        "UPDATE node_events SET visible_to = '' "
-        "WHERE node_id IS DISTINCT FROM 'None' AND NOT EXISTS ("
-        "SELECT 1 FROM nodes WHERE CAST(nodes.id AS VARCHAR) = node_events.node_id)"
-    )
-    # Creation events used to store the literal 'None'. A name does not identify a
-    # node, so never derive an owner from it: keep the event public only if the name
-    # belongs to shared nodes alone.
-    op.execute(
-        "UPDATE node_events SET visible_to = '' WHERE node_id = 'None' AND ("
-        "NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.name = node_events.node_name) "
-        "OR EXISTS (SELECT 1 FROM nodes WHERE nodes.name = node_events.node_name "
-        "AND CAST(nodes.status AS VARCHAR) = 'draft'))"
+        "UPDATE node_events SET visible_to = '' WHERE NOT EXISTS ("
+        "SELECT 1 FROM nodes WHERE CAST(nodes.id AS VARCHAR) = node_events.node_id "
+        "AND (CAST(nodes.status AS VARCHAR) = 'draft' "
+        "OR nodes.name = node_events.node_name))"
     )
     op.execute("UPDATE node_events SET node_id = NULL WHERE node_id = 'None'")
 

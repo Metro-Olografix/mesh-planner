@@ -36,6 +36,28 @@ def dsn(url) -> str:
     return url.set(drivername="postgresql").render_as_string(hide_password=False)
 
 
+def scratch_url(configured: str, name: str):
+    """The configured URL, but for database name, whatever its query says."""
+    url = make_url(configured).difference_update_query(["database", "dbname"])
+    return url.set(database=name)
+
+
+async def assert_connects_to(url, name: str) -> None:
+    """Check both ways the tests connect, before anything is written."""
+    engine = create_async_engine(url)
+    try:
+        async with engine.connect() as conn:
+            current = (await conn.execute(text("SELECT current_database()"))).scalar()
+    finally:
+        await engine.dispose()
+    assert current == name
+    conn = await asyncpg.connect(dsn(url))
+    try:
+        assert await conn.fetchval("SELECT current_database()") == name
+    finally:
+        await conn.close()
+
+
 def upgrade(url, revision: str) -> None:
     result = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", revision],
@@ -65,11 +87,22 @@ async def pg_url():
     try:
         await admin.execute(f"CREATE DATABASE {name}")
         try:
-            yield server.set(database=name)
+            url = scratch_url(configured, name)
+            await assert_connects_to(url, name)
+            yield url
         finally:
             await admin.execute(f"DROP DATABASE {name} WITH (FORCE)")
     finally:
         await admin.close()
+
+
+@pytest.mark.parametrize("query", ["", "?database=prod", "?dbname=prod&ssl=prefer"])
+async def test_scratch_url_ignores_database_in_query(query):
+    url = scratch_url(f"postgresql+asyncpg://u:p@localhost/prod{query}", "scratch")
+    _, connect_args = url.get_dialect()().create_connect_args(url)
+    assert connect_args["database"] == "scratch"
+    assert "dbname" not in connect_args
+    assert ("ssl" in connect_args) == ("ssl" in query)
 
 
 # ── Migration 0003 ───────────────────────────────────────────────────────────
@@ -78,17 +111,16 @@ async def pg_url():
 async def test_0003_backfills_event_visibility(pg_url):
     upgrade(pg_url, "0002")
     ids = {k: uuid.uuid4() for k in ("draft", "public", "renamed", "dup_a", "dup_b")}
-    ids |= {"twin_a": uuid.uuid4(), "twin_b": uuid.uuid4()}
+    ids["published"] = uuid.uuid4()
     nodes = [
         ("draft", "Secret", "draft", "alice"),
         ("public", "Tower", "planned", "alice"),
         ("renamed", "New name", "deployed", "alice"),
+        # Was a draft called "Hidden plan", then renamed and published
+        ("published", "Site", "planned", "alice"),
         # Same name, one shared and one draft, different creators
         ("dup_a", "Roof", "planned", "alice"),
         ("dup_b", "Roof", "draft", "bob"),
-        # Same name, both shared
-        ("twin_a", "Hill", "planned", "alice"),
-        ("twin_b", "Hill", "deployed", "bob"),
     ]
     gone = str(uuid.uuid4())
     # label: (node_id, node_name, expected visible_to)
@@ -98,12 +130,15 @@ async def test_0003_backfills_event_visibility(pg_url):
         "other creator's draft": (str(ids["dup_b"]), "Roof", "bob"),
         "public": (str(ids["public"]), "Tower", None),
         "public, name also used by a draft": (str(ids["dup_a"]), "Roof", None),
-        "public, old name": (str(ids["renamed"]), "Old name", None),
+        "public, old name": (str(ids["renamed"]), "Old name", ""),
+        "public, new name": (str(ids["renamed"]), "New name", None),
+        "published, name as a draft": (str(ids["published"]), "Hidden plan", ""),
+        "published, current name": (str(ids["published"]), "Site", None),
+        "published, name of another node": (str(ids["published"]), "Tower", ""),
         "deleted": (gone, "Gone", ""),
         "deleted, name of a public node": (gone, "Tower", ""),
         "no id": (None, "Tower", ""),
-        "legacy public": ("None", "Tower", None),
-        "legacy public, duplicate name": ("None", "Hill", None),
+        "legacy public": ("None", "Tower", ""),
         "legacy draft": ("None", "Secret", ""),
         "legacy public and draft": ("None", "Roof", ""),
         "legacy renamed": ("None", "Old name", ""),
