@@ -134,3 +134,41 @@ def test_free_space_return_path_respects_receiver_sensitivity():
     matrix = build_snr_matrix(nodes, {})
     assert matrix[0][1] is None
     assert matrix[1][0] is None
+
+
+@pytest.mark.asyncio
+async def test_auto_trigger_claims_nodes_once(client, create, find, monkeypatch):
+    queued = []
+
+    async def enqueue(node_id, token):
+        queued.append((str(node_id), token))
+
+    monkeypatch.setattr("app.api.coverage._run_splat", enqueue)
+    a, b = await create("A"), await create("B", lat=42.36)
+    assert "triggered" in (await find(a, b))["message"]
+    for node_id in (a, b):
+        status = (await client.get(f"/api/coverage/{node_id}/status")).json()
+        assert status["status"] == "processing"
+    result = await find(a, b)
+    assert result["found"]
+    assert "still computing for: " in result["message"]
+    assert sorted(node_id for node_id, _ in queued) == sorted([a, b])
+
+
+@pytest.mark.asyncio
+async def test_old_raster_is_not_used_during_a_recompute(
+    client, create, find, splat_stub, monkeypatch
+):
+    splat_stub.return_value = _make_geotiff(42.0, 43.0, 14.0, 15.0, pixel_value=255)
+    a, b = await create("A"), await create("B", lat=42.36)
+    await find(a, b)
+    assert not (await find(a, b))["found"]  # the rasters say: out of reach
+
+    async def enqueue(*_args):
+        pass
+
+    monkeypatch.setattr("app.api.coverage._run_splat", enqueue)
+    await client.post("/api/coverage/recompute_all")
+    result = await find(a, b)
+    assert result["found"]
+    assert "still computing" in result["message"]

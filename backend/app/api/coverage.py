@@ -13,7 +13,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select, update
 
 from app.access import accessible_nodes_clause, can_access_node, event_audience
 from app.auth import get_current_user
@@ -37,6 +37,15 @@ _splat = Splat(
 )
 
 
+# How a run moves through the coverage_cache row of its node:
+#   claim    status=processing, invalidated=False, task_id=<new token>
+#   finish   status=completed or failed, task_id=None
+# A newer claim replaces the token, which makes any older run void. If the node was
+# edited while a run was computing, its result is discarded: failed + invalidated.
+# Every change to the row is made while holding a lock on the node row (always
+# node first, then cache), and no lock or connection is held while a run computes.
+
+
 async def _load_node(db: AsyncSession, node_id: UUID) -> Node | None:
     result = await db.execute(
         select(Node)
@@ -44,6 +53,93 @@ async def _load_node(db: AsyncSession, node_id: UUID) -> Node | None:
         .options(selectinload(Node.hardware), selectinload(Node.coverage))
     )
     return result.scalar_one_or_none()
+
+
+async def _lock_nodes(db: AsyncSession, *where: ColumnElement[bool]) -> list[Node]:
+    """Lock the matching nodes until commit and return their current state.
+
+    Coverage is loaded without the GeoTIFF, which must not be read afterwards.
+    """
+    result = await db.execute(
+        select(Node)
+        .where(*where)
+        .order_by(Node.id)  # same order for everyone, to avoid deadlocks
+        .with_for_update()
+        .options(selectinload(Node.coverage).defer(CoverageCache.geotiff))
+        .execution_options(populate_existing=True)
+    )
+    return list(result.scalars())
+
+
+async def _lock_node(db: AsyncSession, node_id: UUID, user: dict) -> Node:
+    """Lock a node, answering 404 if it is missing or someone else's draft."""
+    nodes = await _lock_nodes(
+        db, Node.id == node_id, accessible_nodes_clause(user["sub"])
+    )
+    if not nodes:
+        raise HTTPException(404, "Node not found")
+    return nodes[0]
+
+
+async def _start_runs(
+    db: AsyncSession, nodes: list[Node], background_tasks: BackgroundTasks
+) -> None:
+    """Claim locked nodes for new runs, commit, and enqueue the runs."""
+    runs = []
+    for node in nodes:
+        if node.coverage is None:
+            node.coverage = CoverageCache(id=uuid.uuid4(), node_id=node.id)
+        node.coverage.status = "processing"
+        node.coverage.invalidated = False
+        node.coverage.task_id = str(uuid.uuid4())
+        runs.append((node.id, node.coverage.task_id))
+    await db.commit()
+    for node_id, token in runs:
+        background_tasks.add_task(_run_splat, node_id, token)
+
+
+async def start_missing_runs(
+    db: AsyncSession,
+    node_ids: list[UUID],
+    user: dict,
+    background_tasks: BackgroundTasks,
+) -> None:
+    """Start runs for those nodes that still need one once they are locked."""
+    nodes = await _lock_nodes(
+        db, Node.id.in_(node_ids), accessible_nodes_clause(user["sub"])
+    )
+    missing = [n for n in nodes if needs_coverage(n)]
+    await _start_runs(db, missing, background_tasks)
+
+
+def needs_coverage(node: Node) -> bool:
+    """True if there is no result for the current parameters and none is coming.
+
+    A failure counts as a result: retrying it with the same parameters is futile.
+    """
+    cov = node.coverage
+    if cov is None:
+        return True
+    if cov.status == "processing":
+        return False
+    return cov.invalidated or cov.status not in ("completed", "failed")
+
+
+async def reset_interrupted_runs() -> None:
+    """Release runs that a restart interrupted, so they are computed on demand.
+
+    Call this at startup only, before serving requests: it assumes that no run is
+    active, which holds because the application is a single process.
+    """
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            update(CoverageCache)
+            .where(CoverageCache.status == "processing")
+            .values(status="failed", invalidated=True, task_id=None)
+        )
+        await db.commit()
+    if result.rowcount:
+        logger.info("Reset %d interrupted coverage runs", result.rowcount)
 
 
 async def _get_node_with_coverage(db: AsyncSession, node_id: UUID, user: dict) -> Node:
@@ -68,18 +164,8 @@ def _raster_params(node: Node) -> tuple:
     )
 
 
-def _coverage_row(db: AsyncSession, node: Node) -> CoverageCache:
-    if node.coverage is None:
-        node.coverage = CoverageCache(id=uuid.uuid4(), node_id=node.id)
-        db.add(node.coverage)
-    return node.coverage
-
-
-async def _compute_coverage(db: AsyncSession, node: Node) -> bytes:
-    """Mark the node as processing, then run SPLAT! and return the GeoTIFF."""
-    _coverage_row(db, node).status = "processing"
-    await db.commit()
-
+async def _compute_coverage(node: Node) -> bytes:
+    """Run SPLAT! for a node, which may be detached, and return the GeoTIFF."""
     hw = node.hardware
     gain = (
         node.antenna_gain_dbi
@@ -130,61 +216,69 @@ async def _compute_coverage(db: AsyncSession, node: Node) -> bytes:
     return await loop.run_in_executor(None, _splat.coverage_prediction, req)
 
 
-async def _store_result(node_id: UUID, params: tuple, geotiff: bytes | None) -> None:
-    """Persist and broadcast the outcome of a run; geotiff is None if it failed."""
-    # A new session, because the node may have changed while SPLAT! was running
+async def _store_result(
+    node_id: UUID, token: str, params: tuple | None, geotiff: bytes | None
+) -> None:
+    """Persist and broadcast the outcome of a run; geotiff is None if it failed.
+
+    params are the ones the run used, or None if it did not get that far.
+    """
     async with AsyncSessionLocal() as db:
-        node = await _load_node(db, node_id)
-        if node is None:
+        nodes = await _lock_nodes(db, Node.id == node_id)
+        if not nodes:
             logger.info("Node %s was deleted, coverage result discarded", node_id)
             return
-        cache = _coverage_row(db, node)
+        node = nodes[0]
+        cache = node.coverage
+        if cache is None or cache.task_id != token:
+            logger.info("Coverage run for node %s was superseded", node_id)
+            return
+        changed = _raster_params(node) != params
+        if changed and geotiff is not None:
+            logger.info("Node %s was edited, coverage result discarded", node_id)
+            geotiff = None
         cache.geotiff = geotiff
         if geotiff is None:
             cache.status = "failed"
         else:
             cache.status = "completed"
             cache.computed_at = datetime.utcnow()
-        # Also for failures, so that they are not retried until something changes
-        cache.invalidated = _raster_params(node) != params
+        # A failure is only retried automatically if the parameters are new
+        cache.invalidated = changed
+        cache.task_id = None
+        event = {"id": str(node_id), "name": node.name, "status": cache.status}
+        audience = event_audience(node)
         await db.commit()
-        await sse_manager.broadcast(
-            "coverage_updated",
-            {
-                "id": str(node_id),
-                "name": node.name,
-                "status": cache.status,
-            },
-            visible_to=event_audience(node),
-        )
+        await sse_manager.broadcast("coverage_updated", event, visible_to=audience)
 
 
-async def _run_splat(node_id: UUID) -> None:
+async def _run_splat(node_id: UUID, token: str) -> None:
     """Background task: run SPLAT! and persist GeoTIFF to the coverage_cache table.
 
-    Never raises, since that would skip the background tasks queued after it.
+    Does nothing if the node was claimed again since this token was issued. Never
+    raises, since that would skip the background tasks queued after it.
     """
+    params = geotiff = None
     try:
-        geotiff = None
         async with AsyncSessionLocal() as db:
             node = await _load_node(db, node_id)
-            if node is None:
-                logger.info("Node %s no longer exists, coverage skipped", node_id)
-                return
-            params = _raster_params(node)
-            try:
-                geotiff = await _compute_coverage(db, node)
-                logger.info("Coverage computed for node %s", node_id)
-            except Exception as exc:
-                logger.error("SPLAT! failed for node %s: %s", node_id, exc)
+        if node is None or node.coverage is None or node.coverage.task_id != token:
+            logger.info("Coverage run for node %s is obsolete, skipped", node_id)
+            return
+        params = _raster_params(node)
+        geotiff = await _compute_coverage(node)
+        logger.info("Coverage computed for node %s", node_id)
+    except Exception as exc:
+        logger.error("SPLAT! failed for node %s: %s", node_id, exc)
+    try:
+        await _store_result(node_id, token, params, geotiff)
+    except Exception as exc:
+        # Do not leave the node in "processing" if only the raster is at fault
+        logger.error("Storing coverage failed for node %s: %s", node_id, exc)
         try:
-            await _store_result(node_id, params, geotiff)
-        except Exception as exc:
-            # Do not leave the node in "processing" if only the raster is at fault
-            logger.error("Storing coverage failed for node %s: %s", node_id, exc)
-            await _store_result(node_id, params, None)
-    except Exception:
-        logger.exception("Coverage task failed for node %s", node_id)
+            await _store_result(node_id, token, params, None)
+        except Exception:
+            logger.exception("Coverage task failed for node %s", node_id)
 
 
 @router.post("/{node_id}/invalidate", status_code=200)
@@ -194,7 +288,7 @@ async def invalidate_coverage(
     user: dict = Depends(get_current_user),
 ):
     """Mark the coverage cache as invalidated, forcing a recompute on next request."""
-    node = await _get_node_with_coverage(db, node_id, user)
+    node = await _lock_node(db, node_id, user)
     if node.coverage:
         node.coverage.invalidated = True
         await db.commit()
@@ -214,12 +308,9 @@ async def invalidate_and_recompute(
     user: dict = Depends(get_current_user),
 ):
     """Invalidate existing coverage and immediately enqueue a fresh SPLAT! computation."""
-    node = await _get_node_with_coverage(db, node_id, user)
-    if node.coverage:
-        node.coverage.invalidated = True
-        await db.commit()
-        logger.info("Coverage invalidated and recompute enqueued for node %s", node_id)
-    background_tasks.add_task(_run_splat, node_id)
+    node = await _lock_node(db, node_id, user)
+    await _start_runs(db, [node], background_tasks)
+    logger.info("Coverage invalidated and recompute enqueued for node %s", node_id)
     return {"status": "queued", "node_id": str(node_id)}
 
 
@@ -231,8 +322,8 @@ async def trigger_coverage(
     user: dict = Depends(get_current_user),
 ):
     """Enqueue a SPLAT! coverage computation for a node."""
-    await _get_node_with_coverage(db, node_id, user)  # 404 if not found
-    background_tasks.add_task(_run_splat, node_id)
+    node = await _lock_node(db, node_id, user)
+    await _start_runs(db, [node], background_tasks)
     return {"status": "queued", "node_id": str(node_id)}
 
 
@@ -262,6 +353,9 @@ async def get_geotiff(
     node = await _get_node_with_coverage(db, node_id, user)
     if not node.coverage or not node.coverage.geotiff:
         raise HTTPException(404, "Coverage data not available — trigger /compute first")
+    # Dependencies are cleaned up after the response: do not occupy a pooled
+    # connection while a slow client downloads
+    await db.close()
     return StreamingResponse(
         io.BytesIO(node.coverage.geotiff),
         media_type="image/tiff",
@@ -276,18 +370,7 @@ async def recompute_all_coverage(
     user: dict = Depends(get_current_user),
 ):
     """Invalidate and recompute coverage for all nodes the user can access."""
-    result = await db.execute(
-        select(Node)
-        .where(accessible_nodes_clause(user["sub"]))
-        .options(selectinload(Node.coverage))
-    )
-    nodes = result.scalars().all()
-    count = 0
-    for n in nodes:
-        if n.coverage:
-            n.coverage.invalidated = True
-        background_tasks.add_task(_run_splat, n.id)
-        count += 1
-    await db.commit()
-    logger.info("Recompute-all triggered for %d nodes", count)
-    return {"status": "queued", "nodes_queued": count}
+    nodes = await _lock_nodes(db, accessible_nodes_clause(user["sub"]))
+    await _start_runs(db, nodes, background_tasks)
+    logger.info("Recompute-all triggered for %d nodes", len(nodes))
+    return {"status": "queued", "nodes_queued": len(nodes)}

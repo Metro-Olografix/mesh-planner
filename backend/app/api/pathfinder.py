@@ -23,11 +23,11 @@ router = APIRouter(prefix="/api/path", tags=["pathfinder"])
 
 def _has_valid_coverage(node: Node) -> bool:
     cov = node.coverage
-    return bool(cov and cov.geotiff and not cov.invalidated and cov.status != "failed")
+    return bool(cov and cov.status == "completed" and not cov.invalidated)
 
 
 def _has_failed(node: Node) -> bool:
-    """True if coverage failed with the current parameters, so a retry is futile."""
+    """True if coverage failed with the current parameters."""
     cov = node.coverage
     return bool(cov and cov.status == "failed" and not cov.invalidated)
 
@@ -87,19 +87,13 @@ async def find_path(
         )
 
     # Auto-trigger SPLAT! coverage for nodes that lack it
-    from app.api.coverage import _run_splat
+    from app.api.coverage import needs_coverage, start_missing_runs
 
-    nodes_missing = [
-        n
-        for n in nodes
-        if not _has_valid_coverage(n)
-        and not _has_failed(n)
-        and not (n.coverage and n.coverage.status == "processing")
-    ]
+    nodes_missing = [n for n in nodes if needs_coverage(n)]
     if nodes_missing:
-        for n in nodes_missing:
-            background_tasks.add_task(_run_splat, n.id)
+        missing_ids = [n.id for n in nodes_missing]
         missing_names = ", ".join(n.name for n in nodes_missing)
+        await start_missing_runs(db, missing_ids, user, background_tasks)
         logger.info("Auto-triggered coverage for: %s", missing_names)
         return PathResult(
             found=False,
@@ -146,11 +140,7 @@ async def find_path(
     # Nodes whose coverage is still being computed — path uses Friis fallback
     # for these, so results may be suboptimal.
     nodes_processing = [
-        n
-        for n in nodes
-        if n.coverage
-        and n.coverage.status == "processing"
-        and not _has_valid_coverage(n)
+        n for n in nodes if n.coverage and n.coverage.status == "processing"
     ]
     nodes_failed = [n for n in nodes if _has_failed(n)]
 
