@@ -116,7 +116,8 @@ def _splat_pixel_to_dbm(pixel: int, rx_sensitivity_dbm: float) -> float:
 
     Coverage is generated with min_dbm = rx_sensitivity and
     max_dbm = rx_sensitivity + COVERAGE_DYNAMIC_RANGE_DB, mapping linearly
-    to pixels 0–254.
+    to pixels 0–254.  rx_sensitivity is that of the node whose coverage the
+    raster shows (the transmitter), not of the node receiving the signal.
     """
     min_dbm = rx_sensitivity_dbm
     max_dbm = rx_sensitivity_dbm + COVERAGE_DYNAMIC_RANGE_DB
@@ -166,8 +167,9 @@ def build_snr_matrix(
       - Otherwise: Friis free-space SNR minus a penalty to discourage
         unvalidated links.
 
-    Links whose SNR falls below the LoRa demodulation threshold for the
-    receiver's spreading factor are rejected.
+    Links are rejected if, in either direction, the received power is below the
+    receiver's sensitivity or the SNR is below the LoRa demodulation threshold
+    for the receiver's spreading factor.
     """
     n = len(graph_nodes)
     matrix: List[List[Optional[float]]] = [[None] * n for _ in range(n)]
@@ -212,23 +214,32 @@ def build_snr_matrix(
 
             # Forward direction (TX → RX)
             if tx_pixel is not None:
-                fwd_rx_dbm = _splat_pixel_to_dbm(tx_pixel, rx.rx_sensitivity_dbm)
+                fwd_rx_dbm = _splat_pixel_to_dbm(tx_pixel, tx.rx_sensitivity_dbm)
                 fwd_snr = fwd_rx_dbm - nf
             else:
+                fwd_rx_dbm = friis_rx
                 fwd_snr = friis_rx - nf - _FRIIS_ONLY_PENALTY_DB
 
             # Reverse direction (RX → TX): use reverse SPLAT! pixel if available
             if reverse_pixel is not None:
-                rev_rx_dbm = _splat_pixel_to_dbm(reverse_pixel, tx.rx_sensitivity_dbm)
+                rev_rx_dbm = _splat_pixel_to_dbm(reverse_pixel, rx.rx_sensitivity_dbm)
                 rev_nf = noise_floor_dbm(tx.lora_preset)
                 rev_snr = rev_rx_dbm - rev_nf
             else:
                 # Friis for reverse: RX node transmits, TX node receives
-                rev_friis = friis_rx_dbm(
+                rev_rx_dbm = friis_rx_dbm(
                     rx.tx_dbm, rx.tx_gain_dbi, tx.rx_gain_dbi, rx.freq_mhz, dist
                 )
                 rev_nf = noise_floor_dbm(tx.lora_preset)
-                rev_snr = rev_friis - rev_nf - _FRIIS_ONLY_PENALTY_DB
+                rev_snr = rev_rx_dbm - rev_nf - _FRIIS_ONLY_PENALTY_DB
+
+            # ── Reject links below the receiver's own sensitivity ────────
+            # A raster is cut off at the sensitivity of the node that produced
+            # it, and the SNR threshold below ignores the hardware.
+            if fwd_rx_dbm < rx.rx_sensitivity_dbm:
+                continue
+            if rev_rx_dbm < tx.rx_sensitivity_dbm:
+                continue
 
             # Mesh links are bidirectional — use the weaker direction
             snr = min(fwd_snr, rev_snr)

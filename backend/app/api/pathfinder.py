@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.access import accessible_nodes_clause
 from app.auth import get_current_user
 from app.database import get_db
 from app.models.node import Node
@@ -20,6 +21,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/path", tags=["pathfinder"])
 
 
+def _has_valid_coverage(node: Node) -> bool:
+    cov = node.coverage
+    return bool(cov and cov.geotiff and not cov.invalidated and cov.status != "failed")
+
+
+def _has_failed(node: Node) -> bool:
+    """True if coverage failed with the current parameters, so a retry is futile."""
+    cov = node.coverage
+    return bool(cov and cov.status == "failed" and not cov.invalidated)
+
+
 @router.post("/find", response_model=PathResult)
 async def find_path(
     req: PathRequest,
@@ -27,9 +39,11 @@ async def find_path(
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    # Load all nodes regardless of status so planned nodes can also be used in simulations
+    # Planned nodes can also be used in simulations; other users' drafts cannot
     result = await db.execute(
-        select(Node).options(selectinload(Node.hardware), selectinload(Node.coverage))
+        select(Node)
+        .where(accessible_nodes_clause(user["sub"]))
+        .options(selectinload(Node.hardware), selectinload(Node.coverage))
     )
     nodes = result.scalars().all()
 
@@ -78,7 +92,8 @@ async def find_path(
     nodes_missing = [
         n
         for n in nodes
-        if not (n.coverage and n.coverage.geotiff and not n.coverage.invalidated)
+        if not _has_valid_coverage(n)
+        and not _has_failed(n)
         and not (n.coverage and n.coverage.status == "processing")
     ]
     if nodes_missing:
@@ -125,9 +140,7 @@ async def find_path(
     dst_idx = node_idx[str(req.destination_node_id)]
 
     coverage_data = {
-        str(n.id): n.coverage.geotiff
-        for n in nodes
-        if n.coverage and n.coverage.geotiff and not n.coverage.invalidated
+        str(n.id): n.coverage.geotiff for n in nodes if _has_valid_coverage(n)
     }
 
     # Nodes whose coverage is still being computed — path uses Friis fallback
@@ -137,8 +150,9 @@ async def find_path(
         for n in nodes
         if n.coverage
         and n.coverage.status == "processing"
-        and not (n.coverage.geotiff and not n.coverage.invalidated)
+        and not _has_valid_coverage(n)
     ]
+    nodes_failed = [n for n in nodes if _has_failed(n)]
 
     logger.info(
         "Path request: %s → %s (%d nodes in graph)",
@@ -151,12 +165,18 @@ async def find_path(
         graph, matrix, src_idx=src_idx, dst_idx=dst_idx
     )
 
-    processing_warning = ""
+    warnings = ""
     if nodes_processing:
         processing_names = ", ".join(n.name for n in nodes_processing)
-        processing_warning = (
+        warnings += (
             f" (coverage still computing for: {processing_names}"
             " — results may change once complete)"
+        )
+    if nodes_failed:
+        failed_names = ", ".join(n.name for n in nodes_failed)
+        warnings += (
+            f" (coverage failed for: {failed_names}"
+            " — free-space estimate used, terrain ignored)"
         )
 
     if path_indices is None:
@@ -171,7 +191,7 @@ async def find_path(
             bottleneck_snr_db=None,
             total_relay_hops=0,
             message=f"No viable path found between {src_node.name} and {dst_node.name}"
-            + processing_warning,
+            + warnings,
         )
 
     hops: list[HopInfo] = []
@@ -215,5 +235,5 @@ async def find_path(
         hops=hops,
         bottleneck_snr_db=round(bottleneck, 1),
         total_relay_hops=relay_count,
-        message=msg + processing_warning,
+        message=msg + warnings,
     )
