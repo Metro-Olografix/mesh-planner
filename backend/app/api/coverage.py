@@ -23,7 +23,11 @@ from app.models.coverage_cache import CoverageCache
 from app.models.node import Node
 from app.models.coverage_request import CoveragePredictionRequest
 from app.services.clutter import resolve_clutter_height
-from app.services.pathfinder import COVERAGE_DYNAMIC_RANGE_DB
+from app.services.pathfinder import (
+    COVERAGE_MAX_DBM,
+    COVERAGE_MIN_DBM,
+    COVERAGE_RX_GAIN_DBI,
+)
 from app.services.splat import Splat
 from app.services.sse import sse_manager
 
@@ -206,13 +210,13 @@ async def _compute_coverage(node: Node) -> bytes:
         tx_gain=gain,
         frequency_mhz=hw.frequency_mhz,
         rx_height=1.5,
-        rx_gain=2.0,
-        signal_threshold=hw.rx_sensitivity_dbm,
+        rx_gain=COVERAGE_RX_GAIN_DBI,
+        signal_threshold=COVERAGE_MIN_DBM,
         clutter_height=clutter_m,
         radius=(node.sim_radius_km or 10.0) * 1000,
         colormap="plasma",
-        min_dbm=hw.rx_sensitivity_dbm,
-        max_dbm=hw.rx_sensitivity_dbm + COVERAGE_DYNAMIC_RANGE_DB,
+        min_dbm=COVERAGE_MIN_DBM,
+        max_dbm=COVERAGE_MAX_DBM,
         high_resolution=getattr(node, "high_resolution", True),
     )
     return await loop.run_in_executor(None, _splat.coverage_prediction, req)

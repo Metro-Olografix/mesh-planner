@@ -342,6 +342,8 @@ graph TD
 ### RF Propagation Model (SPLAT! + ITM)
 Uses the **Irregular Terrain Model (ITM / Longley-Rice)** — path loss over irregular terrain, accounting for diffraction, ground reflections, and atmospheric bending.
 - **Model**: `olditm` (Standard ITM, preferred for Meshtastic frequencies).
+- **Link budget**: Transmit power plus both antenna gains, minus path loss. Coverage maps assume a 2 dBi receiver; the Path Planner uses each node's own gain.
+- **Displayed area**: Where a device with the node's own sensitivity would hear it. The stored raster reaches lower (−150 dBm), so the Path Planner also finds links to more sensitive receivers.
 - **Auto-Invalidation**: If any RF-relevant field (lat, lon, hardware, antenna height, etc.) changes, the coverage cache is automatically marked stale and requires a re-run.
 
 ### Intelligent Clutter Modeling
@@ -373,6 +375,8 @@ docker compose exec backend alembic upgrade head   # apply all pending
 docker compose exec backend alembic current        # show current revision
 docker compose exec backend alembic history        # list all revisions
 ```
+
+**Coverage after upgrading to 0004:** stored coverage maps use an older signal scale and are discarded. Each one is computed again when it is next requested, or all at once with `POST /api/coverage/recompute_all`.
 
 **Existing deployments** upgrading from a pre-Alembic version should stamp the database first:
 ```bash

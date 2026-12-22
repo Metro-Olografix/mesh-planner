@@ -35,10 +35,17 @@ LORA_PRESETS: dict[str, dict] = {
 }
 _DEFAULT_PRESET = "MEDIUM_FAST"
 
-# Dynamic range (dB above rx_sensitivity) used when generating SPLAT! coverage
-# GeoTIFFs.  The same value MUST be used in coverage.py when building the
-# CoveragePredictionRequest so pixel↔dBm conversion stays consistent.
-COVERAGE_DYNAMIC_RANGE_DB = 50.0
+# Scale of the node coverage GeoTIFFs: pixels 0–254 map linearly to this range.
+# It is the same for all hardware and starts well below any sensitivity, so that a
+# raster also tells what a receiver better than its own node would hear.  The width
+# is a multiple of 31 because SPLAT! takes 32 colour levels in whole dBm.
+# frontend/src/utils/raster.ts uses the same values; changing them requires a
+# migration that invalidates the stored rasters.
+COVERAGE_MIN_DBM = -150.0
+COVERAGE_MAX_DBM = -57.0
+
+# Receiver antenna gain assumed by coverage rasters
+COVERAGE_RX_GAIN_DBI = 2.0
 
 # Minimum required SNR (dB) per LoRa spreading factor for successful
 # demodulation (from Semtech SX1262 datasheet, Table 11-2).
@@ -110,18 +117,13 @@ def _splat_read_pixel(geotiff_bytes: bytes, lat: float, lon: float) -> Optional[
         return None
 
 
-def _splat_pixel_to_dbm(pixel: int, rx_sensitivity_dbm: float) -> float:
+def _splat_pixel_to_dbm(pixel: int, rx_gain_dbi: float = COVERAGE_RX_GAIN_DBI) -> float:
     """
-    Convert a SPLAT! GeoTIFF pixel value (0–254) to received power in dBm.
-
-    Coverage is generated with min_dbm = rx_sensitivity and
-    max_dbm = rx_sensitivity + COVERAGE_DYNAMIC_RANGE_DB, mapping linearly
-    to pixels 0–254.  rx_sensitivity is that of the node whose coverage the
-    raster shows (the transmitter), not of the node receiving the signal.
+    Convert a SPLAT! GeoTIFF pixel value (0–254) to the power in dBm received
+    with an antenna of the given gain.
     """
-    min_dbm = rx_sensitivity_dbm
-    max_dbm = rx_sensitivity_dbm + COVERAGE_DYNAMIC_RANGE_DB
-    return min_dbm + (pixel / 254.0) * (max_dbm - min_dbm)
+    dbm = COVERAGE_MIN_DBM + (pixel / 254.0) * (COVERAGE_MAX_DBM - COVERAGE_MIN_DBM)
+    return dbm + rx_gain_dbi - COVERAGE_RX_GAIN_DBI
 
 
 @dataclass
@@ -214,7 +216,7 @@ def build_snr_matrix(
 
             # Forward direction (TX → RX)
             if tx_pixel is not None:
-                fwd_rx_dbm = _splat_pixel_to_dbm(tx_pixel, tx.rx_sensitivity_dbm)
+                fwd_rx_dbm = _splat_pixel_to_dbm(tx_pixel, rx.rx_gain_dbi)
                 fwd_snr = fwd_rx_dbm - nf
             else:
                 fwd_rx_dbm = friis_rx
@@ -222,7 +224,7 @@ def build_snr_matrix(
 
             # Reverse direction (RX → TX): use reverse SPLAT! pixel if available
             if reverse_pixel is not None:
-                rev_rx_dbm = _splat_pixel_to_dbm(reverse_pixel, rx.rx_sensitivity_dbm)
+                rev_rx_dbm = _splat_pixel_to_dbm(reverse_pixel, tx.rx_gain_dbi)
                 rev_nf = noise_floor_dbm(tx.lora_preset)
                 rev_snr = rev_rx_dbm - rev_nf
             else:
@@ -234,8 +236,8 @@ def build_snr_matrix(
                 rev_snr = rev_rx_dbm - rev_nf - _FRIIS_ONLY_PENALTY_DB
 
             # ── Reject links below the receiver's own sensitivity ────────
-            # A raster is cut off at the sensitivity of the node that produced
-            # it, and the SNR threshold below ignores the hardware.
+            # Rasters extend below it, and the SNR threshold below ignores the
+            # hardware.
             if fwd_rx_dbm < rx.rx_sensitivity_dbm:
                 continue
             if rev_rx_dbm < tx.rx_sensitivity_dbm:

@@ -22,11 +22,15 @@ from app.database import get_db
 from app.models.hardware_profile import HardwareProfile
 from app.models.coverage_request import CoveragePredictionRequest
 from app.services.clutter import resolve_clutter_height
-from app.services.pathfinder import COVERAGE_DYNAMIC_RANGE_DB
+from app.services.pathfinder import COVERAGE_RX_GAIN_DBI
 from app.services.splat import Splat
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/try", tags=["try"])
+
+# Colour range above the hardware's sensitivity. These rasters are only displayed,
+# so unlike node coverage they need no common scale.
+_DISPLAY_RANGE_DB = 50.0
 
 _splat = Splat(
     splat_path=settings.splat_path,
@@ -197,13 +201,13 @@ async def try_simulate(
         tx_gain=tx_gain,
         frequency_mhz=frequency,
         rx_height=1.5,
-        rx_gain=2.0,
+        rx_gain=COVERAGE_RX_GAIN_DBI,
         signal_threshold=sensitivity,
         clutter_height=clutter_m,
         radius=settings.try_max_radius_km * 1000,
         colormap="plasma",
         min_dbm=sensitivity,
-        max_dbm=sensitivity + COVERAGE_DYNAMIC_RANGE_DB,
+        max_dbm=sensitivity + _DISPLAY_RANGE_DB,
         high_resolution=False,
     )
 

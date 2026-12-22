@@ -20,6 +20,7 @@ import { getAccessToken } from '../auth'
 import { useAuthStore } from '../stores/auth'
 import { useUIStore } from '../stores/ui'
 import { formatCoord, fuzzCoords, offsetsRevision } from '../utils/privacy'
+import { coverageColor } from '../utils/raster'
 
 // We use custom divIcons for all markers so no default icon fix is needed
 
@@ -267,6 +268,8 @@ async function loadRaster(id: string) {
 /** Draw a loaded raster with the same offset as its node, replacing its current layer. */
 function drawRaster(id: string) {
   const raster = rasters.get(id)
+  const node = props.nodes.find(n => n.id === id)
+  if (!node) return
   const [dLat, dLon] = displayPos(0, 0, id)
   // Shift a copy, so that offsets never add up on the original
   const shifted = Object.assign(Object.create(Object.getPrototypeOf(raster)), raster, {
@@ -277,7 +280,14 @@ function drawRaster(id: string) {
   })
   // No caching: the library shares its tile cache between all layers, whatever their raster
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const layer = new GeoRasterLayer({ georaster: shifted, opacity: 0.65, noDataValue: 255, resolution: 256, caching: false } as any)
+  const layer = new GeoRasterLayer({
+    georaster: shifted,
+    opacity: 0.65,
+    noDataValue: 255,
+    resolution: 256,
+    caching: false,
+    pixelValuesToColorFn: coverageColor(raster.palette, node.hardware.rx_sensitivity_dbm),
+  } as any)
   rasterLayers.get(id)?.remove()
   layer.addTo(map)
   rasterLayers.set(id, layer)

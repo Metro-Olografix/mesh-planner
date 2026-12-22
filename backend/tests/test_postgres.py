@@ -174,6 +174,39 @@ async def test_0003_backfills_event_visibility(pg_url):
     }
 
 
+async def test_0004_discards_rasters_with_the_old_scale(pg_url):
+    upgrade(pg_url, "0003")
+    conn = await asyncpg.connect(dsn(pg_url))
+    try:
+        await conn.execute(
+            "INSERT INTO hardware_profiles (id, name, manufacturer, tx_power_dbm)"
+            " VALUES ('hw', 'hw', 'test', 20)"
+        )
+        for status, raster in (("completed", b"old"), ("failed", None)):
+            node_id = uuid.uuid4()
+            await conn.execute(
+                "INSERT INTO nodes (id, name, lat, lon, hardware_id, created_by)"
+                " VALUES ($1, 'n', 1, 2, 'hw', 'alice')",
+                node_id,
+            )
+            await conn.execute(
+                "INSERT INTO coverage_cache (id, node_id, status, geotiff,"
+                " invalidated) VALUES ($1, $2, $3, $4, false)",
+                uuid.uuid4(),
+                node_id,
+                status,
+                raster,
+            )
+        upgrade(pg_url, "head")
+        rows = await conn.fetch("SELECT * FROM coverage_cache")
+    finally:
+        await conn.close()
+    assert {(r["status"], r["invalidated"], r["geotiff"]) for r in rows} == {
+        ("completed", True, None),
+        ("failed", False, None),
+    }
+
+
 # ── Concurrent changes ───────────────────────────────────────────────────────
 
 

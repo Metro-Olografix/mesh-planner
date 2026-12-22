@@ -24,7 +24,12 @@ from app.services.clutter import (
     _tile_name,
     resolve_clutter_height,
 )
-from app.services.pathfinder import _splat_pixel_to_dbm, _splat_read_pixel
+from app.services.pathfinder import (
+    COVERAGE_MAX_DBM,
+    COVERAGE_MIN_DBM,
+    _splat_pixel_to_dbm,
+    _splat_read_pixel,
+)
 from app.services.splat import Splat
 
 
@@ -209,6 +214,7 @@ class TestCreateSplatLrp:
             time_fraction=90.0,
             tx_power=17.0,
             tx_gain=2.0,
+            rx_gain=2.0,
             system_loss=2.0,
         )
         defaults.update(overrides)
@@ -226,6 +232,7 @@ class TestCreateSplatLrp:
             time_fraction=90.0,
             tx_power=17.0,
             tx_gain=2.0,
+            rx_gain=2.0,
             system_loss=2.0,
         )
         assert isinstance(result, bytes)
@@ -264,23 +271,29 @@ class TestCreateSplatLrp:
         assert float(lines[7]) == pytest.approx(0.90)
 
     def test_erp_calculation(self):
-        # ERP = 10^((tx_power + tx_gain - system_loss - 30) / 10) Watts
-        content = self._make_lrp(tx_power=17.0, tx_gain=2.0, system_loss=2.0)
+        # Gains are in dBi, ERP refers to a dipole (2.14 dBi)
+        content = self._make_lrp(
+            tx_power=17.0, tx_gain=2.0, rx_gain=3.0, system_loss=2.0
+        )
         lines = [ln.split(";")[0].strip() for ln in content.strip().split("\n")]
-        expected_erp = 10 ** ((17.0 + 2.0 - 2.0 - 30) / 10)
+        expected_erp = 10 ** ((17.0 + 2.0 + 3.0 - 2.0 - 2.14 - 30) / 10)
         assert float(lines[8]) == pytest.approx(expected_erp, rel=1e-3)
 
     def test_erp_with_zero_gain_loss(self):
-        # 20 dBm, 0 dB gain, 0 dB loss → 10^((20-30)/10) = 0.1 W
-        content = self._make_lrp(tx_power=20.0, tx_gain=0.0, system_loss=0.0)
+        # 20 dBm into a dipole without loss → 0.1 W
+        content = self._make_lrp(
+            tx_power=20.0, tx_gain=2.14, rx_gain=0.0, system_loss=0.0
+        )
         lines = [ln.split(";")[0].strip() for ln in content.strip().split("\n")]
         assert float(lines[8]) == pytest.approx(0.1, rel=1e-3)
 
     def test_low_erp_is_not_rounded_to_zero(self):
         """SPLAT! outputs path loss instead of dBm when ERP is 0."""
-        content = self._make_lrp(tx_power=1.0, tx_gain=-30.0, system_loss=0.0)
+        content = self._make_lrp(
+            tx_power=1.0, tx_gain=-30.0, rx_gain=0.0, system_loss=0.0
+        )
         lines = [ln.split(";")[0].strip() for ln in content.strip().split("\n")]
-        assert float(lines[8]) == pytest.approx(10**-5.9, rel=1e-3)
+        assert float(lines[8]) == pytest.approx(10**-6.114, rel=1e-3)
 
     def test_frequency_in_content(self):
         content = self._make_lrp(frequency_mhz=433.5)
@@ -469,13 +482,19 @@ class TestCreateSplatGeotiff:
                 # At least some pixels should not be nodata
                 assert (data != 255).any()
 
-    @pytest.mark.parametrize("dbm", [-137.0, -136.0, -120.5, -112.0, -88.0, -87.0])
+    @pytest.mark.parametrize("dbm", [-150.0, -149.0, -120.5, -112.0, -58.0, -57.0])
     def test_level_survives_encoding_and_decoding(self, dbm):
         """The pathfinder must read back the level that was encoded here."""
-        lut = Splat.create_splat_colorbar("plasma", -137.0, -87.0)
-        rgb = tuple(int(c) for c in lut[round((dbm + 137.0) / 50.0 * 254)])
+        low, high = COVERAGE_MIN_DBM, COVERAGE_MAX_DBM
+        lut = Splat.create_splat_colorbar("plasma", low, high)
+        rgb = tuple(int(c) for c in lut[round((dbm - low) / (high - low) * 254)])
         pixel = _splat_read_pixel(self._run(rgb=rgb), 42.5, 14.5)
-        assert _splat_pixel_to_dbm(pixel, -137.0) == pytest.approx(dbm, abs=0.5)
+        assert _splat_pixel_to_dbm(pixel) == pytest.approx(dbm, abs=0.5)
+
+    def test_coverage_scale_has_whole_dbm_levels(self):
+        """Other levels would be truncated in the .dcf file, shifting the scale."""
+        levels = np.linspace(COVERAGE_MAX_DBM, COVERAGE_MIN_DBM, 32)
+        assert (levels == levels.astype(int)).all()
 
     def test_malformed_kml_raises(self):
         ppm = _make_ppm(5, 5, (100, 100, 100))

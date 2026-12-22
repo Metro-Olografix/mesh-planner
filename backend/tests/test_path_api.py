@@ -7,7 +7,8 @@ from uuid import uuid4
 import pytest
 
 from app.services.pathfinder import (
-    COVERAGE_DYNAMIC_RANGE_DB,
+    COVERAGE_MAX_DBM,
+    COVERAGE_MIN_DBM,
     build_snr_matrix,
     noise_floor_dbm,
 )
@@ -100,16 +101,16 @@ def _mixed_pair(sensitivity_a=-137.0, sensitivity_b=-120.0):
     return [a, b]
 
 
-def _raster(dbm: float, sensitivity: float) -> bytes:
-    """A raster as produced by a node of this sensitivity, with a uniform level."""
-    pixel = round((dbm - sensitivity) / COVERAGE_DYNAMIC_RANGE_DB * 254)
+def _raster(dbm: float) -> bytes:
+    """A coverage raster with a uniform level."""
+    span = COVERAGE_MAX_DBM - COVERAGE_MIN_DBM
+    pixel = round((dbm - COVERAGE_MIN_DBM) / span * 254)
     return _make_geotiff(42.0, 43.0, 14.0, 15.0, pixel_value=pixel)
 
 
-def test_rasters_are_decoded_with_the_transmitter_sensitivity():
-    nodes = _mixed_pair()
-    cov = {"node-0": _raster(-100.0, -137.0), "node-1": _raster(-100.0, -120.0)}
-    matrix = build_snr_matrix(nodes, cov)
+def test_rasters_do_not_depend_on_the_hardware_sensitivity():
+    cov = {"node-0": _raster(-100.0), "node-1": _raster(-100.0)}
+    matrix = build_snr_matrix(_mixed_pair(), cov)
     expected = pytest.approx(-100.0 - noise_floor_dbm(), abs=0.2)
     assert matrix[0][1] == expected
     assert matrix[1][0] == expected
@@ -117,15 +118,26 @@ def test_rasters_are_decoded_with_the_transmitter_sensitivity():
 
 def test_signal_below_receiver_sensitivity_is_rejected():
     # -123 dBm passes the SF9 SNR threshold (about -126.5 dBm) but not hw -120
-    nodes = _mixed_pair()
-    cov = {"node-0": _raster(-123.0, -137.0), "node-1": _raster(-100.0, -120.0)}
-    matrix = build_snr_matrix(nodes, cov)
+    cov = {"node-0": _raster(-123.0), "node-1": _raster(-100.0)}
+    matrix = build_snr_matrix(_mixed_pair(), cov)
     assert matrix[0][1] is None
     assert matrix[1][0] is None
+    assert build_snr_matrix(_mixed_pair(sensitivity_b=-130.0), cov)[0][1] is not None
 
-    nodes = _mixed_pair(sensitivity_b=-130.0)
-    cov = {"node-0": _raster(-123.0, -137.0), "node-1": _raster(-100.0, -130.0)}
+
+def test_sensitive_receiver_hears_a_node_with_a_poor_one():
+    # Below node 0's own sensitivity, where its raster used to end
+    nodes = _mixed_pair(sensitivity_a=-120.0, sensitivity_b=-137.0)
+    cov = {"node-0": _raster(-124.0), "node-1": _raster(-110.0)}
     assert build_snr_matrix(nodes, cov)[0][1] is not None
+
+
+def test_receiver_gain_counts_in_each_direction():
+    nodes = _mixed_pair()
+    nodes[1].rx_gain_dbi = 8.0  # node 0 keeps the 2 dBi that rasters assume
+    cov = {"node-0": _raster(-106.0), "node-1": _raster(-90.0)}
+    expected = -106.0 + 6.0 - noise_floor_dbm()
+    assert build_snr_matrix(nodes, cov)[0][1] == pytest.approx(expected, abs=0.2)
 
 
 def test_free_space_return_path_respects_receiver_sensitivity():

@@ -20,7 +20,9 @@ from rasterio.io import MemoryFile
 from rasterio.transform import from_bounds
 
 from app.services.pathfinder import (
-    COVERAGE_DYNAMIC_RANGE_DB,
+    COVERAGE_MAX_DBM,
+    COVERAGE_MIN_DBM,
+    COVERAGE_RX_GAIN_DBI,
     GraphNode,
     _FRIIS_ONLY_PENALTY_DB,
     _LORA_MIN_SNR_DB,
@@ -160,18 +162,19 @@ class TestFriis:
 
 
 class TestSplatPixelConversion:
-    def test_pixel_0_equals_sensitivity(self):
-        dbm = _splat_pixel_to_dbm(0, -137.0)
-        assert dbm == pytest.approx(-137.0)
-
-    def test_pixel_254_equals_sensitivity_plus_range(self):
-        dbm = _splat_pixel_to_dbm(254, -137.0)
-        assert dbm == pytest.approx(-137.0 + COVERAGE_DYNAMIC_RANGE_DB)
+    def test_scale_ends(self):
+        assert _splat_pixel_to_dbm(0) == pytest.approx(COVERAGE_MIN_DBM)
+        assert _splat_pixel_to_dbm(254) == pytest.approx(COVERAGE_MAX_DBM)
 
     def test_pixel_127_is_midpoint(self):
-        dbm = _splat_pixel_to_dbm(127, -137.0)
-        expected = -137.0 + (127 / 254.0) * COVERAGE_DYNAMIC_RANGE_DB
-        assert dbm == pytest.approx(expected)
+        expected = (COVERAGE_MIN_DBM + COVERAGE_MAX_DBM) / 2
+        assert _splat_pixel_to_dbm(127) == pytest.approx(expected)
+
+    def test_receiver_gain_is_applied(self):
+        gain = COVERAGE_RX_GAIN_DBI
+        reference = _splat_pixel_to_dbm(100)
+        assert _splat_pixel_to_dbm(100, gain) == pytest.approx(reference)
+        assert _splat_pixel_to_dbm(100, gain + 4) == pytest.approx(reference + 4)
 
 
 class TestSplatReadPixel:
