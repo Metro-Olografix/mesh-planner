@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sys
 from logging.config import fileConfig
 from pathlib import Path
@@ -15,10 +16,13 @@ from app.database import Base
 import app.models  # noqa: F401 — registers models with Base.metadata
 
 config = context.config
-if config.config_file_name is not None:
+# Only for the alembic CLI: when the app runs migrations at startup, its own logging
+# is already set up and fileConfig would disable its loggers and reset LOG_LEVEL.
+if config.config_file_name is not None and not logging.getLogger().handlers:
     fileConfig(config.config_file_name)
 
-config.set_main_option("sqlalchemy.url", settings.database_url)
+# The config interpolates "%", which percent-encoded credentials contain
+config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
 target_metadata = Base.metadata
 
 

@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, triggerRef } from 'vue'
 import { type User } from 'oidc-client-ts'
-import { getUser, logout as authLogout, isPublicAccessEnabled } from '../auth'
+import { getUser, logout as authLogout, onTokenExpired, onUserLoaded, isPublicAccessEnabled } from '../auth'
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
@@ -15,7 +15,6 @@ export const useAuthStore = defineStore('auth', () => {
       user.value?.profile?.email ??
       'Unknown'
   )
-  const accessToken = computed(() => user.value?.access_token ?? null)
 
   async function init() {
     user.value = await getUser()
@@ -30,5 +29,9 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = null
   }
 
-  return { user, isAuthenticated, isReadOnly, username, accessToken, init, setUser, logout }
+  onUserLoaded(setUser)   // also when the token is renewed
+  // "expired" depends on the time, so tell the computed values above to check it again
+  onTokenExpired(() => { if (isPublicAccessEnabled()) triggerRef(user) })
+
+  return { user, isAuthenticated, isReadOnly, username, init, setUser, logout }
 })

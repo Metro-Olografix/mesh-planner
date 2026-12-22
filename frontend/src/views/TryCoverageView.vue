@@ -23,7 +23,7 @@
       </div>
 
       <!-- Click-to-place hint (step 1) -->
-      <div v-if="showClickHint && !pickedLat" class="map-click-hint">
+      <div v-if="showClickHint && pickedLat === undefined" class="map-click-hint">
         {{ $t('try.location.instruction') }}
       </div>
 
@@ -59,6 +59,7 @@ import GeoRasterLayer from 'georaster-layer-for-leaflet'
 import parseGeoraster from 'georaster'
 import { setLanguage } from '../i18n'
 import TryWizard from '../components/try/TryWizard.vue'
+import { paletteColor } from '../utils/raster'
 
 const { locale } = useI18n()
 const route = useRoute()
@@ -86,11 +87,42 @@ interface InitialForm {
 const initialForm = ref<InitialForm>({})
 const autoRun = ref(false)
 
+/** Runs before the wizard is created, since it copies these values only once. */
+function readQuery() {
+  const param = (key: string) => {
+    const value = route.query[key]
+    return typeof value === 'string' ? value : ''
+  }
+  const lat = parseFloat(param('lat'))
+  const lon = parseFloat(param('lon'))
+  const h = parseFloat(param('h'))
+  const env = param('env')
+  const preset = param('preset')
+
+  if (lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+    pickedLat.value = lat
+    pickedLon.value = lon
+    showClickHint.value = false
+  }
+  const form: InitialForm = {}
+  if (param('hw')) form.hardware_id = param('hw')
+  if (h >= 1 && h <= 30) form.height_m = h
+  if (['auto', 'urban', 'suburban', 'rural', 'open'].includes(env)) form.environment = env
+  if (['SHORT_FAST', 'SHORT_SLOW', 'MEDIUM_FAST', 'MEDIUM_SLOW', 'LONG_FAST', 'LONG_SLOW', 'VERY_LONG_SLOW'].includes(preset)) {
+    form.lora_preset = preset
+  }
+  initialForm.value = form
+
+  // Run at once if the link is complete
+  autoRun.value = pickedLat.value !== undefined && Object.keys(form).length === 4
+}
+readQuery()
+
 // ── Shareable URL ────────────────────────────────────────────────────────────
 const lastParams = ref<Record<string, string>>({})
 
 const shareableUrl = computed(() => {
-  if (!pickedLat.value || !pickedLon.value || !lastParams.value.hw) return ''
+  if (pickedLat.value === undefined || pickedLon.value === undefined || !lastParams.value.hw) return ''
   const q = new URLSearchParams({
     lat: pickedLat.value.toFixed(6),
     lon: pickedLon.value.toFixed(6),
@@ -112,7 +144,7 @@ function onParamsReady(params: {
     preset: params.lora_preset,
   }
   // Update browser URL without a navigation so the link is shareable
-  if (pickedLat.value && pickedLon.value) {
+  if (pickedLat.value !== undefined && pickedLon.value !== undefined) {
     const q = new URLSearchParams({
       lat: pickedLat.value.toFixed(6),
       lon: pickedLon.value.toFixed(6),
@@ -171,38 +203,14 @@ onMounted(() => {
     history.replaceState(null, '', '/try')
   })
 
-  // Read query params and pre-fill
-  const q = route.query
-  const lat = parseFloat(q.lat as string)
-  const lon = parseFloat(q.lon as string)
-  const hw = q.hw as string | undefined
-  const h = parseFloat(q.h as string)
-  const env = q.env as string | undefined
-  const preset = q.preset as string | undefined
-
-  if (!isNaN(lat) && !isNaN(lon) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
-    pickedLat.value = lat
-    pickedLon.value = lon
-    showClickHint.value = false
-    placeMarker(lat, lon)
-    map.setView([lat, lon], 12)
-  }
-
-  if (hw) initialForm.value.hardware_id = hw
-  if (!isNaN(h) && h >= 1 && h <= 30) initialForm.value.height_m = h
-  if (env && ['auto', 'urban', 'suburban', 'rural', 'open'].includes(env)) initialForm.value.environment = env
-  if (preset && ['SHORT_FAST', 'SHORT_SLOW', 'MEDIUM_FAST', 'MEDIUM_SLOW', 'LONG_FAST', 'LONG_SLOW', 'VERY_LONG_SLOW'].includes(preset)) {
-    initialForm.value.lora_preset = preset
-  }
-
-  // Auto-run if all params are present in the URL
-  if (!isNaN(lat) && !isNaN(lon) && hw && !isNaN(h) && env && preset) {
-    lastParams.value = { hw, h: String(Math.round(h)), env, preset }
-    autoRun.value = true
+  if (pickedLat.value !== undefined && pickedLon.value !== undefined) {
+    placeMarker(pickedLat.value, pickedLon.value)
+    map.setView([pickedLat.value, pickedLon.value], 12)
   }
 })
 
 onUnmounted(() => {
+  rasterId++
   map?.remove()
 })
 
@@ -216,13 +224,25 @@ function placeMarker(lat: number, lon: number) {
 }
 
 // ── Coverage rendering ────────────────────────────────────────────────────────
+let rasterId = 0   // identifies the latest raster, to discard one still being parsed
+
 async function onCoverageReady(buf: ArrayBuffer) {
   clearCoverage()
+  const id = rasterId
   loadingCoverage.value = true
   try {
     const gr = await parseGeoraster(buf)
+    if (id !== rasterId) return
+    // No caching: the library shares its tile cache between all layers, whatever their raster
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    rasterLayer = new GeoRasterLayer({ georaster: gr, opacity: 0.7, noDataValue: 255, resolution: 256 } as any)
+    rasterLayer = new GeoRasterLayer({
+      georaster: gr,
+      opacity: 0.7,
+      noDataValue: 255,
+      resolution: 256,
+      caching: false,
+      pixelValuesToColorFn: paletteColor(gr.palette),
+    } as any)
     rasterLayer.addTo(map)
     // Derive zoom target from the simulation point + radius rather than the
     // GeoTIFF extent, which can span full terrain tiles and cause a zoom-out.
@@ -249,11 +269,13 @@ async function onCoverageReady(buf: ArrayBuffer) {
   } catch {
     // parse failure — coverage just won't appear, not fatal
   } finally {
-    loadingCoverage.value = false
+    if (id === rasterId) loadingCoverage.value = false
   }
 }
 
 function clearCoverage() {
+  rasterId++
+  loadingCoverage.value = false
   if (rasterLayer) {
     map.removeLayer(rasterLayer)
     rasterLayer = null

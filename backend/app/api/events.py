@@ -4,7 +4,7 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_optional_user, validate_token
@@ -27,16 +27,17 @@ async def sse_stream(request: Request, token: str | None = Query(None)):
     (EventSource API does not support custom headers).
     When PUBLIC_ACCESS=true, unauthenticated connections are allowed.
     """
+    user_sub: str | None = None
     if token:
-        await validate_token(token)
+        user_sub = (await validate_token(token))["sub"]
     elif not settings.public_access:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
 
-    authenticated = token is not None
-    queue = sse_manager.connect()
+    authenticated = user_sub is not None
+    queue = sse_manager.connect(user_sub)
     logger.debug("SSE client connected from %s", request.client)
 
     async def generate():
@@ -78,13 +79,19 @@ async def sse_stream(request: Request, token: str | None = Query(None)):
 
 @router.get("/events/recent")
 async def recent_events(
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
     user: dict | None = Depends(get_optional_user),
 ):
     """Return the most recent node activity events, newest first."""
+    visible = NodeEvent.visible_to.is_(None)
+    if user and user["sub"]:  # '' marks quarantined events
+        visible = or_(visible, NodeEvent.visible_to == user["sub"])
     result = await db.execute(
-        select(NodeEvent).order_by(NodeEvent.timestamp.desc()).limit(limit)
+        select(NodeEvent)
+        .where(visible)
+        .order_by(NodeEvent.timestamp.desc())
+        .limit(limit)
     )
     events = result.scalars().all()
     return [

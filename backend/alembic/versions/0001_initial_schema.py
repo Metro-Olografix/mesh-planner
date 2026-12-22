@@ -39,8 +39,7 @@ def upgrade() -> None:
         sa.Column("is_custom", sa.Boolean(), server_default="false"),
     )
 
-    nodestatus.create(op.get_bind(), checkfirst=True)
-
+    # Creating the table also creates the nodestatus enum type
     op.create_table(
         "nodes",
         sa.Column("id", UUID(as_uuid=True), primary_key=True),

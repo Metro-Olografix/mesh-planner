@@ -99,14 +99,18 @@
       "visible": "Visible",
       "computed": "Computed",
       "not_computed": "Not computed",
-      "computing": "Computing"
+      "computing": "Computing",
+      "failed": "Failed"
     },
     "messages": {
       "trigger_failed": "Failed to trigger coverage: {err}",
       "still_computing": "Coverage is still computing, please wait...",
       "recompute_failed": "Failed to recompute coverage: {err}",
       "comp_failed": "Coverage computation failed for this node",
-      "comp_timeout": "Coverage computation timed out"
+      "comp_outdated": "The node was changed during the computation. Recompute its coverage.",
+      "comp_timeout": "Coverage computation timed out",
+      "edit_node_gone": "The node you were editing is no longer available.",
+      "save_failed": "Failed to save node: {err}"
     }
   },
   "path": {
@@ -249,7 +253,9 @@
       "busy": "The server is busy with other simulations. Please try again in a minute.",
       "failed": "The simulation failed. Please try again.",
       "no_location": "Please select a location on the map first.",
-      "no_device": "Please choose a device."
+      "no_device": "Please choose a device.",
+      "devices": "The device list could not be loaded.",
+      "retry": "Retry"
     }
   }
 }

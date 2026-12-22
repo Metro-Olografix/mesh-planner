@@ -8,11 +8,17 @@ RUN apt-get update && apt-get install -y \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-RUN git clone --depth=1 https://github.com/jmcmellen/splat /build/splat
+# Pinned commit; fetched by SHA because `git clone --branch` only takes refs
+ARG SPLAT_COMMIT=08f06f56470a8361a5609503a6b1cb02f07f48dc
 WORKDIR /build/splat
+RUN git init -q . && \
+    git fetch --depth=1 https://github.com/jmcmellen/splat "$SPLAT_COMMIT" && \
+    git checkout -q FETCH_HEAD
+# Drop -march so gcc targets its portable baseline (x86-64 / armv8-a). The script
+# passes `uname -m`, which gcc rejects on arm64 (aarch64 is not a valid -march).
 # configure prompts: (8) MAXPAGES 64 for standard, (4) MAXPAGES 16 for HD
 RUN chmod +x build configure install utils/build utils/install && \
-    sed -i.bak 's/-march=\$cpu/-march=native/g' build && \
+    sed -i.bak 's/-march=\$cpu//g' build && \
     printf "8\n4\n" | ./configure
 
 # ── Stage 2: runtime ──────────────────────────────────────────────────────────
@@ -39,4 +45,5 @@ COPY backend/app/ app/
 COPY backend/alembic.ini .
 COPY backend/alembic/ alembic/
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# X-Forwarded-For is handled by the app alone (TRUSTED_PROXIES)
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

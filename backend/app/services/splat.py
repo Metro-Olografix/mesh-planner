@@ -31,6 +31,9 @@ logging.getLogger("botocore").setLevel(logging.WARNING)
 logging.getLogger("s3transfer").setLevel(logging.WARNING)
 logging.getLogger("urllib3").setLevel(logging.WARNING)
 
+# Gain of a half-wave dipole, with the value that SPLAT! uses
+DIPOLE_GAIN_DBI = 2.14
+
 
 class Splat:
     def __init__(
@@ -178,6 +181,7 @@ class Splat:
                             time_fraction=request.time_fraction,
                             tx_power=request.tx_power,
                             tx_gain=request.tx_gain,
+                            rx_gain=request.rx_gain,
                             system_loss=request.system_loss,
                         )
                     )
@@ -390,6 +394,7 @@ class Splat:
         time_fraction: float,
         tx_power: float,
         tx_gain: float,
+        rx_gain: float,
         system_loss: float,
     ) -> bytes:
         """
@@ -405,7 +410,9 @@ class Splat:
             situation_fraction (float): Fraction of situations (percentage, 0-100).
             time_fraction (float): Fraction of time (percentage, 0-100).
             tx_power (float): Transmitter power in dBm.
-            tx_gain (float): Transmitter antenna gain in dB.
+            tx_gain (float): Transmitter antenna gain in dBi.
+            rx_gain (float): Receiver antenna gain in dBi. SPLAT! has no such parameter
+                and assumes 0 dBi, so it is added to the transmitted power.
             system_loss (float): System losses in dB (e.g., cable loss).
 
         Returns:
@@ -425,14 +432,19 @@ class Splat:
         }
         polarization_map = {"horizontal": 0, "vertical": 1}
 
-        # Calculate ERP in Watts
-        erp_watts = 10 ** ((tx_power + tx_gain - system_loss - 30) / 10)
+        # Calculate ERP in Watts. ERP refers to a dipole, while the gains are in dBi:
+        # SPLAT! adds the difference back when it computes the received power.
+        erp_dbm = tx_power + tx_gain + rx_gain - system_loss - DIPOLE_GAIN_DBI
+        erp_watts = 10 ** ((erp_dbm - 30) / 10)
         logger.debug(
-            f"Calculated ERP in Watts: {erp_watts:.2f} "
-            f"(tx_power={tx_power}, tx_gain={tx_gain}, system_loss={system_loss})"
+            f"Calculated ERP in Watts: {erp_watts:.9f} "
+            f"(tx_power={tx_power}, tx_gain={tx_gain}, rx_gain={rx_gain}, "
+            f"system_loss={system_loss})"
         )
 
-        # Generate the content, maintaining the SPLAT! format
+        # Generate the content, maintaining the SPLAT! format. ERP needs enough
+        # decimals for low powers: SPLAT! treats 0 as "no ERP" and would output
+        # path loss instead of signal level.
         try:
             contents = (
                 f"{ground_dielectric:.3f}  ; Earth Dielectric Constant\n"
@@ -443,7 +455,7 @@ class Splat:
                 f"{polarization_map[polarization]}  ; Polarization\n"
                 f"{situation_fraction / 100.0:.2f} ; Fraction of situations\n"
                 f"{time_fraction / 100.0:.2f}  ; Fraction of time\n"
-                f"{erp_watts:.2f}  ; ERP in Watts\n"
+                f"{erp_watts:.9f}  ; ERP in Watts\n"
             )
             logger.debug(f"Generated .lrp file contents:\n{contents}")
             return contents.encode("utf-8")  # Return as bytes

@@ -31,12 +31,14 @@ export interface MeshNode {
   sim_radius_km: number
   environment: NodeEnvironment
   lora_preset: LoraPreset
+  high_resolution?: boolean
   notes?: string | null
-  created_by?: string
+  created_by?: string   // absent for guests
   created_at?: string
   updated_at?: string
   hardware: HardwareProfile
   coverage_status: string | null
+  coverage_computed_at?: string | null   // changes with every new raster; absent for guests
 }
 
 export interface NodeCreate {

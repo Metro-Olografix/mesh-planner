@@ -70,6 +70,9 @@
             <div class="text-muted" style="font-size:.72rem">
               {{ formatCoord(node.lat, uiStore.privacyMode) }}, {{ formatCoord(node.lon, uiStore.privacyMode) }} &nbsp;|&nbsp; {{ node.height_m }}m AGL
             </div>
+            <div v-if="!readOnly && node.coverage_status === 'failed'" class="text-danger" style="font-size:.72rem">
+              ⚠ {{ $t('node.messages.comp_failed') }}
+            </div>
           </div>
 
           <!-- Actions -->
@@ -78,7 +81,7 @@
               v-if="!readOnly"
               class="action-btn coverage-btn"
               :class="{ 'coverage-btn--active': visibleCoverage.has(node.id) }"
-              :title="visibleCoverage.has(node.id) ? 'Hide coverage' : 'Show coverage'"
+              :title="coverageAriaLabel(node)"
               :aria-label="coverageAriaLabel(node)"
               @click="onCoverageClick(node, $event)"
             >
@@ -115,22 +118,23 @@
 
     <!-- Legend (write-mode only — coverage controls are hidden in read-only) -->
     <div v-if="!readOnly" class="px-3 py-2 border-top bg-light" style="font-size:.75rem">
-      <div class="d-flex gap-3 text-muted" style="font-size:.7rem">
+      <div class="d-flex flex-wrap column-gap-3 text-muted" style="font-size:.7rem">
         <span>◉ {{ $t('node.legend.visible') }}</span>
         <span>◎ {{ $t('node.legend.computed') }}</span>
         <span>○ {{ $t('node.legend.not_computed') }}</span>
         <span>⏳ {{ $t('node.legend.computing') }}</span>
+        <span>⚠ {{ $t('node.legend.failed') }}</span>
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, type Directive } from 'vue'
+import { ref, computed, watch, onUnmounted, type Directive } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { HardwareProfile, MeshNode, NodeCreate, NodeUpdate } from '../types'
 import NodeForm from './NodeForm.vue'
-import { useNodesStore } from '../stores/nodes'
+import { ApiError, useNodesStore } from '../stores/nodes'
 import { useUIStore } from '../stores/ui'
 import { formatCoord } from '../utils/privacy'
 
@@ -202,6 +206,26 @@ const statusCounts = computed(() => {
   }
 })
 
+// The node being edited was deleted or became someone else's draft
+watch(
+  () => !!editingNode.value && !isListed(editingNode.value.id),
+  (gone) => {
+    if (!gone) return
+    onCancel()
+    uiStore.showToast(t('node.messages.edit_node_gone'), 'info')
+  },
+)
+
+// Reads the store because props are only updated on the next render
+function isListed(id: string) {
+  return store.nodes.some(n => n.id === id)
+}
+
+/** The node was deleted or became private: the store has removed it already. */
+function isGone(id: string, err: unknown) {
+  return (err instanceof ApiError && err.status === 404) || !isListed(id)
+}
+
 function addNew() {
   editingNode.value = null
   showForm.value = true
@@ -221,10 +245,14 @@ function startEdit(node: MeshNode) {
 
 async function onSave(payload: NodeCreate | NodeUpdate) {
   const wasNew = !editingNode.value
-  if (editingNode.value) {
-    await store.updateNode(editingNode.value.id, payload as NodeUpdate)
-  } else {
-    await store.createNode(payload as NodeCreate)
+  const id = editingNode.value?.id
+  try {
+    if (id) await store.updateNode(id, payload as NodeUpdate)
+    else await store.createNode(payload as NodeCreate)
+  } catch (err) {
+    // If the node is gone, the watcher above closes the form and says so
+    if (!id || !isGone(id, err)) uiStore.showToast(t('node.messages.save_failed', { err }), 'danger')
+    return
   }
   showForm.value = false
   editingNode.value = null
@@ -241,6 +269,7 @@ async function confirmDelete(id: string) {
   confirmDeleteId.value = null
   if (confirmTimeout) clearTimeout(confirmTimeout)
   openMenu.value = null
+  if (editingNode.value?.id === id) onCancel()
   await store.deleteNode(id)
 }
 
@@ -255,78 +284,98 @@ async function onCoverageClick(node: MeshNode, event: MouseEvent) {
     emit('toggleCoverage', node.id)
     return
   }
-  // Auto-trigger computation if not ready
-  if (!node.coverage_status || node.coverage_status === 'none' || node.coverage_status === 'invalidated') {
-    console.log('[coverage] triggering compute for', node.name)
-    try {
-      await store.triggerCoverage(node.id)
-      console.log('[coverage] compute triggered, starting poll for', node.name)
-      pollUntilReady(node.id)
-    } catch (err) {
-      console.error('[coverage] triggerCoverage failed for', node.name, err)
-      uiStore.showToast(t('node.messages.trigger_failed', { err }), 'danger')
-    }
-  } else if (node.coverage_status === 'processing') {
-    console.log('[coverage] already processing', node.name)
-    uiStore.showToast(t('node.messages.still_computing'), 'info')
-  } else {
-    console.log('[coverage] toggling on', node.name, 'status=', node.coverage_status)
+  if (node.coverage_status === 'completed') {
+    console.log('[coverage] toggling on', node.name)
     emit('toggleCoverage', node.id)
-  }
-}
-
-async function recompute(node: MeshNode) {
-  console.log('[coverage] recompute', node.name, 'status=', node.coverage_status)
-  if (node.coverage_status === 'processing') {
-    uiStore.showToast(t('node.messages.still_computing'), 'info')
     return
   }
+  await startRun(node, false)
+}
+
+function recompute(node: MeshNode) {
+  return startRun(node, true)
+}
+
+function coverageStatus(id: string) {
+  return store.nodes.find(n => n.id === id)?.coverage_status
+}
+
+const starting = new Set<string>()   // ids whose run is being requested
+
+/** Start a run, unless one is active. With force, also if the coverage is up to date. */
+async function startRun(node: MeshNode, force: boolean) {
+  const id = node.id
+  if (starting.has(id)) return
+  starting.add(id)
   try {
-    await store.invalidateAndRecompute(node.id)
-    console.log('[coverage] invalidate+recompute triggered for', node.name)
-    pollUntilReady(node.id)
+    // A new request would replace an active run, and runs started by others are not announced
+    if (coverageStatus(id) !== 'processing') await store.fetchCoverageStatus(id)
+    const status = coverageStatus(id)
+    if (status === 'processing') {
+      if (!polls.has(id)) pollUntilReady(id)
+      uiStore.showToast(t('node.messages.still_computing'), 'info')
+    } else if (status === 'completed' && !force) {
+      if (!props.visibleCoverage.has(id)) emit('toggleCoverage', id)
+    } else {
+      console.log('[coverage] requesting run for', node.name, 'status=', status, 'force=', force)
+      if (force) await store.invalidateAndRecompute(id)
+      else await store.triggerCoverage(id)
+      pollUntilReady(id)
+    }
   } catch (err) {
-    console.error('[coverage] invalidateAndRecompute failed for', node.name, err)
-    uiStore.showToast(t('node.messages.recompute_failed', { err }), 'danger')
+    if (isGone(id, err)) return
+    console.error('[coverage] run request failed for', node.name, err)
+    uiStore.showToast(t(force ? 'node.messages.recompute_failed' : 'node.messages.trigger_failed', { err }), 'danger')
+  } finally {
+    starting.delete(id)
   }
 }
 
-function pollUntilReady(id: string) {
-  let attempts = 0
+const polls = new Map<string, symbol>()   // id → its only active poll
+onUnmounted(() => polls.clear())
+
+async function pollUntilReady(id: string) {
+  const token = Symbol(id)
+  polls.set(id, token)   // replaces a poll still running for this node
   const maxAttempts = 60  // 2 min timeout
   console.log('[coverage] starting poll for', id)
-  const poll = setInterval(async () => {
-    attempts++
-    try {
-      const status = await store.fetchCoverageStatus(id)
-      console.log(`[coverage] poll #${attempts} for ${id}: status=${status}`)
-      if (status === 'completed') {
-        clearInterval(poll)
-        // Only toggle on if not already shown (SSE may have done it first)
-        if (!props.visibleCoverage.has(id)) {
-          console.log('[coverage] completed, emitting toggleCoverage for', id)
-          emit('toggleCoverage', id)
-        }
-      } else if (status === 'failed') {
-        clearInterval(poll)
-        console.error('[coverage] computation failed for', id)
-        uiStore.showToast(t('node.messages.comp_failed'), 'danger')
-      } else if (attempts >= maxAttempts) {
-        clearInterval(poll)
-        console.error('[coverage] poll timeout for', id)
-        uiStore.showToast(t('node.messages.comp_timeout'), 'warning')
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2000))
+      if (polls.get(id) !== token) return
+      try {
+        await store.fetchCoverageStatus(id)
+      } catch (err) {
+        if (isGone(id, err)) return
+        console.error('[coverage] poll error for', id, err)
       }
-    } catch (err) {
-      console.error('[coverage] poll error for', id, err)
-      clearInterval(poll)
+      if (polls.get(id) !== token) return
+      // The store may have a newer status than this response, received as an event
+      const status = coverageStatus(id)
+      console.log(`[coverage] poll #${attempt} for ${id}: status=${status}`)
+      if (status === 'processing' || status === 'pending') continue
+      if (status === 'completed') {
+        if (!props.visibleCoverage.has(id)) emit('toggleCoverage', id)
+      } else if (status === 'invalidated') {
+        // The node was edited meanwhile: a new run needs a new request from the user
+        uiStore.showToast(t('node.messages.comp_outdated'), 'warning')
+      } else if (status === 'failed') {
+        uiStore.showToast(t('node.messages.comp_failed'), 'danger')
+      }
+      return
     }
-  }, 2000)
+    console.error('[coverage] poll timeout for', id)
+    uiStore.showToast(t('node.messages.comp_timeout'), 'warning')
+  } finally {
+    if (polls.get(id) === token) polls.delete(id)
+  }
 }
 
 function coverageLabel(node: MeshNode): string {
   if (props.visibleCoverage.has(node.id)) return '◉ ' + t('common.on')
   if (node.coverage_status === 'processing') return '⏳'
   if (node.coverage_status === 'completed') return '◎'
+  if (node.coverage_status === 'failed') return '⚠'
   return '○'
 }
 
@@ -334,6 +383,7 @@ function coverageAriaLabel(node: MeshNode): string {
   if (props.visibleCoverage.has(node.id)) return t('node.actions.hide_coverage')
   if (node.coverage_status === 'processing') return t('node.actions.computing_coverage', { name: node.name })
   if (node.coverage_status === 'completed') return t('node.actions.show_coverage')
+  if (node.coverage_status === 'failed') return t('node.actions.recompute_coverage')
   return t('node.actions.compute_show_coverage', { name: node.name })
 }
 </script>

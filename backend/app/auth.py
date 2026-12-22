@@ -6,6 +6,7 @@ Tokens are standard RS256-signed JWTs. Works with any OIDC-compliant provider
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -23,6 +24,9 @@ _optional_security = HTTPBearer(auto_error=False)
 
 _discovery_cache: dict | None = None
 _jwks_cache: dict | None = None
+# time.monotonic() of the last refetch attempt caused by an unknown kid
+_jwks_refetched_at: float | None = None
+_JWKS_REFETCH_COOLDOWN_S = 60.0
 # Cache display names by sub so we only hit UserInfo once per process lifetime
 _display_name_cache: dict[str, str] = {}
 
@@ -44,7 +48,12 @@ async def _get_discovery() -> dict:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
-                _discovery_cache = resp.json()
+                discovery = resp.json()
+            # Never cache an unusable document: it would outlive the outage
+            jwks_uri = httpx.URL(discovery["jwks_uri"])
+            if jwks_uri.scheme not in ("http", "https") or not jwks_uri.host:
+                raise ValueError(f"jwks_uri is not an absolute URL: {jwks_uri}")
+            _discovery_cache = discovery
             logger.info("OIDC discovery document fetched successfully")
         except httpx.ConnectTimeout:
             logger.error(
@@ -66,6 +75,38 @@ async def _get_discovery() -> dict:
     return _discovery_cache
 
 
+def _can_verify_rs256(jwk: dict) -> bool:
+    """A JWKS may also publish encryption keys and keys of other types."""
+    return (
+        jwk.get("kty") == "RSA"
+        and jwk.get("use") in (None, "sig")
+        and jwk.get("alg") in (None, "RS256")
+        and (jwk.get("key_ops") is None or "verify" in jwk["key_ops"])
+    )
+
+
+async def _fetch_jwks() -> dict:
+    """
+    Download the JWKS and return its RS256 verification keys. Raises, without
+    caching anything, if there are none.
+    """
+    discovery = await _get_discovery()
+    jwks_uri = discovery["jwks_uri"]
+    logger.info("Fetching JWKS from %s", jwks_uri)
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            jwks_resp = await client.get(jwks_uri)
+            jwks_resp.raise_for_status()
+            keys = jwks_resp.json()["keys"]
+        jwks = {"keys": [key for key in keys if _can_verify_rs256(key)]}
+        PyJWKSet.from_dict(jwks)  # raises if no key is usable
+        logger.info("JWKS fetched (%d keys)", len(jwks["keys"]))
+    except Exception as exc:
+        logger.error("Failed to fetch JWKS from %s: %s", jwks_uri, exc)
+        raise
+    return jwks
+
+
 async def _get_jwks() -> dict:
     global _jwks_cache
     if _jwks_cache is not None:
@@ -73,22 +114,33 @@ async def _get_jwks() -> dict:
     async with _jwks_lock:
         if _jwks_cache is not None:
             return _jwks_cache
-        discovery = await _get_discovery()
-        jwks_uri = discovery["jwks_uri"]
-        logger.info("Fetching JWKS from %s", jwks_uri)
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                jwks_resp = await client.get(jwks_uri)
-                jwks_resp.raise_for_status()
-                _jwks_cache = jwks_resp.json()
-            logger.info(
-                "JWKS fetched and cached (%d keys)",
-                len(_jwks_cache.get("keys", [])),
-            )
-        except Exception as exc:
-            logger.error("Failed to fetch JWKS from %s: %s", jwks_uri, exc)
-            raise
+        _jwks_cache = await _fetch_jwks()
     return _jwks_cache
+
+
+async def _refetch_jwks(stale: dict) -> dict:
+    """
+    Refetch the JWKS after a kid was not found in stale (signing key rotation).
+    Runs at most once per cooldown, successful or not, so that tokens with random
+    kids cannot flood the provider. Returns the old keys if nothing was fetched.
+    """
+    global _jwks_cache, _jwks_refetched_at
+    async with _jwks_lock:
+        if _jwks_cache is not None and _jwks_cache is not stale:
+            return _jwks_cache  # a concurrent request already refetched
+        now = time.monotonic()
+        if (
+            _jwks_refetched_at is not None
+            and now - _jwks_refetched_at < _JWKS_REFETCH_COOLDOWN_S
+        ):
+            return stale
+        _jwks_refetched_at = now
+        try:
+            _jwks_cache = await _fetch_jwks()
+        except Exception as exc:
+            logger.warning("JWKS refetch failed, keeping the old keys: %s", exc)
+            return stale
+        return _jwks_cache
 
 
 async def get_display_name(token: str, payload: dict) -> str:
@@ -142,31 +194,32 @@ async def get_display_name(token: str, payload: dict) -> str:
 async def validate_token(token: str) -> dict[str, Any]:
     """
     Validate a JWT and return the decoded payload.
-    Raises HTTP 401 on any validation failure.
+    Raises HTTP 401 on any validation failure, or 503 if no signing keys could be
+    obtained yet, since the token may well be valid.
     """
     try:
         jwks_dict = await _get_jwks()
+    except Exception as exc:
+        # _get_discovery / _fetch_jwks have already logged the cause
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Identity provider unavailable, please try again later",
+        ) from exc
+
+    try:
         jwks_set = PyJWKSet.from_dict(jwks_dict)
 
         # Select the signing key via the kid header (standard in OIDC RS256 tokens)
         unverified_header = jwt.get_unverified_header(token)
         kid = unverified_header.get("kid")
         if kid:
-            try:
-                signing_key = jwks_set[kid].key
-            except KeyError:
-                logger.warning("JWT kid=%s not found in JWKS", kid)
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid or expired token",
-                )
-        elif jwks_set.keys:
-            signing_key = jwks_set.keys[0].key
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or expired token",
-            )
+            if kid not in {key.key_id for key in jwks_set.keys}:
+                jwks_set = PyJWKSet.from_dict(await _refetch_jwks(jwks_dict))
+        signing_key = next(
+            (key.key for key in jwks_set.keys if not kid or key.key_id == kid), None
+        )
+        if signing_key is None:
+            raise InvalidTokenError(f"no RS256 signing key for kid={kid}")
 
         decode_options: dict[str, Any] = {}
         decode_kwargs: dict[str, Any] = {
@@ -183,9 +236,11 @@ async def validate_token(token: str) -> dict[str, Any]:
             decode_kwargs["options"] = decode_options
 
         payload = jwt.decode(token, signing_key, **decode_kwargs)
+        if not payload.get("sub"):
+            raise InvalidTokenError("missing or empty sub claim")
         # Stash the raw token so callers can use it for UserInfo lookups
         payload["_access_token"] = token
-        logger.debug("JWT validated for sub=%s", payload.get("sub", "?"))
+        logger.debug("JWT validated for sub=%s", payload["sub"])
         return payload
     except InvalidTokenError as exc:
         logger.warning("JWT validation failed (%s): %s", type(exc).__name__, exc)
@@ -206,7 +261,8 @@ async def get_optional_user(
 ) -> dict[str, Any] | None:
     """
     Returns the authenticated user, or None for unauthenticated requests when
-    PUBLIC_ACCESS is enabled. Raises 401 when PUBLIC_ACCESS is disabled.
+    PUBLIC_ACCESS is enabled. Raises 401 when PUBLIC_ACCESS is disabled, and 503
+    in both cases if the token could not be checked.
     """
     if credentials is None:
         if settings.public_access:
@@ -217,7 +273,7 @@ async def get_optional_user(
         )
     try:
         return await validate_token(credentials.credentials)
-    except HTTPException:
-        if settings.public_access:
+    except HTTPException as exc:
+        if settings.public_access and exc.status_code == status.HTTP_401_UNAUTHORIZED:
             return None
         raise

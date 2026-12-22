@@ -46,7 +46,24 @@ export async function getUser(): Promise<User | null> {
 
 export async function getAccessToken(): Promise<string | null> {
   const user = await getUserManager().getUser()
+  // With public access, an expired session continues as a guest until it is renewed
+  if (user?.expired && _publicAccess) return null
   return user?.access_token ?? null
+}
+
+/** Called after a login and whenever the token is renewed. Returns the unsubscribe function. */
+export function onUserLoaded(cb: (user: User) => void): () => void {
+  return getUserManager().events.addUserLoaded(cb)
+}
+
+/** Called when the token expires without having been renewed. */
+export function onTokenExpired(cb: () => void): () => void {
+  return getUserManager().events.addAccessTokenExpired(cb)
+}
+
+/** Called on logout. Returns the unsubscribe function. */
+export function onUserUnloaded(cb: () => void): () => void {
+  return getUserManager().events.addUserUnloaded(cb)
 }
 
 export async function login(): Promise<void> {

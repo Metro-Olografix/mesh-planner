@@ -47,7 +47,7 @@
         <label class="form-label small mb-1">{{ $t('node.form.antenna_gain') }}</label>
         <input
           v-model.number="form.antenna_gain_dbi"
-          type="number" step="0.1"
+          type="number" step="0.1" min="-30"
           class="form-control form-control-sm"
           :placeholder="selectedHardware ? `default: ${selectedHardware.default_antenna_gain_dbi}` : 'dBi'"
         />
@@ -159,7 +159,7 @@ const form = ref({
   lat: props.prefillLat ?? 42.35,
   lon: props.prefillLon ?? 14.1,
   height_m: 2.0,
-  antenna_gain_dbi: null as number | null,
+  antenna_gain_dbi: null as number | '' | null,   // '' when the input is emptied
   sim_radius_km: 10,
   environment: 'auto' as NodeEnvironment,
   lora_preset: 'MEDIUM_FAST' as NodeCreate['lora_preset'],
@@ -206,7 +206,7 @@ async function submit() {
       lat: form.value.lat,
       lon: form.value.lon,
       height_m: form.value.height_m,
-      antenna_gain_dbi: form.value.antenna_gain_dbi || null,
+      antenna_gain_dbi: form.value.antenna_gain_dbi === '' ? null : form.value.antenna_gain_dbi,
       sim_radius_km: form.value.sim_radius_km,
       environment: form.value.environment,
       lora_preset: form.value.lora_preset,

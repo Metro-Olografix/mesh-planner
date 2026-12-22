@@ -86,6 +86,8 @@ helm upgrade mesh-planner hack/helm/mesh-planner \
   --values my-values.yaml
 ```
 
+> **Upgrade note:** existing deployments with `publicAccess.enabled: true` (`PUBLIC_ACCESS=true`) must set `publicAccess.privacySecret` (`PRIVACY_SECRET`) first, otherwise the chart does not render and the backend does not start. See [Privacy secret](#privacy-secret).
+
 ### Key chart values
 
 | Value | Default | Description |
@@ -93,7 +95,9 @@ helm upgrade mesh-planner hack/helm/mesh-planner \
 | `backend.storage.splatTiles.size` | `10Gi` | Terrain tile cache PVC size |
 | `backend.storage.customAssets.enabled` | `false` | Enable PVC for custom logo/favicon |
 | `ingress.className` | `nginx` | Ingress class name |
+| `backend.trustedProxies` | private ranges | Proxies whose `X-Forwarded-For` is trusted, see [Trusted proxies](#trusted-proxies) |
 | `publicAccess.enabled` | `false` | Unauthenticated read-only mode |
+| `publicAccess.privacySecret` | — | Coordinate fuzzing key, required when `publicAccess.enabled` is `true` |
 | `logLevel` | `INFO` | Backend log verbosity |
 
 > The Ingress is pre-configured with `proxy-buffering: off` and extended timeouts — both required for the SSE stream on `/api/events`.
@@ -170,7 +174,18 @@ When `PUBLIC_ACCESS=true`, unauthenticated visitors can view the map without log
 | — | Jobs tab |
 | — | Path planner |
 
-Coordinates are fuzzed **server-side** using a deterministic algorithm (djb2 hash of the node ID), so the real position is never transmitted to unauthenticated clients. The same algorithm is used client-side for the authenticated privacy-mode toggle.
+Coordinates are fuzzed **server-side** with an offset derived from the node and a secret key, so the real position is never transmitted to unauthenticated clients.
+
+### Privacy secret
+
+`PRIVACY_SECRET` (Helm: `publicAccess.privacySecret`) is the key for the offsets. With `PUBLIC_ACCESS=true` the backend refuses to start if it is shorter than 32 characters. Generate it once and store it with your other secrets:
+
+```bash
+openssl rand -hex 32
+```
+
+- **Keep it stable.** Changing it moves all public markers, and each change reveals more about the real positions, because the different fuzzed points can be combined.
+- **Upgrading** from a version without this setting: deployments with `PUBLIC_ACCESS=true` do not start until it is set, and the public markers move once.
 
 </details>
 
@@ -199,10 +214,51 @@ Results include a **shareable link** that encodes all settings as URL query para
 | Max radius | 3 km | `TRY_MAX_RADIUS_KM` |
 | Resolution | Standard (90 m / 3-arcsecond) | — |
 | Persistence | None — GeoTIFF returned directly | — |
-| Rate limit | 6 / IP / hour | `TRY_RATE_LIMIT_PER_HOUR` |
+| Rate limit | 3 / IP / hour | `TRY_RATE_LIMIT_PER_HOUR` |
 | Concurrency | 2 simultaneous SPLAT! processes | `TRY_MAX_CONCURRENT` |
 
 > Rate limiting is in-process. For multi-instance deployments, replace the in-memory counter with a shared Redis store.
+
+### Trusted proxies
+
+The rate limit uses the address of the direct peer. `X-Forwarded-For` is only read when that peer is listed in `TRUSTED_PROXIES` (comma-separated IPs/CIDRs). Behind a reverse proxy it must be set, otherwise all visitors share one rate-limit bucket.
+
+Only IPs and strict CIDRs are accepted. `*`, hostnames, and CIDRs with host bits set (`10.0.0.1/8` instead of `10.0.0.0/8`) stop startup with an error.
+
+`TRUSTED_PROXIES` is the only setting that matters here: the image starts uvicorn with `--no-proxy-headers`, so `FORWARDED_ALLOW_IPS` has no effect. Pass the same flag if you start uvicorn yourself.
+
+- **Docker Compose:** leave it empty. The Vite dev server does not add `X-Forwarded-For`, so requests through port 5173 share one bucket either way, and trusting it would let clients send their own header.
+- **Helm:** `backend.trustedProxies` defaults to the private ranges `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, which suits an in-cluster ingress. Extend it if your pods use another range or a CDN or load balancer adds its own hop.
+
+With the Helm default, **any other pod that can reach the backend directly can choose the address it is rate-limited by**, by sending its own `X-Forwarded-For`. To prevent this:
+
+- **Narrow `backend.trustedProxies`** to the ingress controller's addresses, if they are fixed or in their own range. The cluster's pod CIDR is usually shared by all pods, so narrowing to it does not exclude the others. Also narrow it when visitors have private addresses (LAN/VPN), because those would be treated as proxies.
+- **Or restrict access with a NetworkPolicy** (needs a CNI that enforces them), so that only the ingress controller reaches the backend. Adjust the namespaces, the release name and the controller labels to your installation:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mesh-planner-backend
+  namespace: mesh-planner
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: mesh-planner
+      app.kubernetes.io/component: backend
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+              app.kubernetes.io/component: controller
+      ports:
+        - port: 8000
+```
 
 </details>
 
@@ -248,12 +304,14 @@ All settings are read from `.env` (Docker Compose) or environment variables inje
 | `OIDC_CLIENT_ID` | ✅ | OAuth client ID of the SPA application |
 | `OIDC_AUDIENCE` | — | Enforce `aud` claim verification (leave empty for Zitadel) |
 | `PUBLIC_ACCESS` | — | `true` to allow unauthenticated read-only access (default: `false`) |
+| `PRIVACY_SECRET` | with `PUBLIC_ACCESS` | Key for fuzzing public coordinates, min. 32 characters (`openssl rand -hex 32`). Keep it stable |
+| `TRUSTED_PROXIES` | — | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` is trusted for the `/try` rate limit (default: empty, use the direct peer) |
 | `CORS_ORIGINS` | — | Comma-separated allowed origins (default: `http://localhost:5173`) |
 | `LOG_LEVEL` | — | `DEBUG` / `INFO` / `WARNING` / `ERROR` (default: `INFO`) |
 | `SPLAT_PATH` | — | Path to SPLAT! binaries (default: `/app`) |
 | `TILE_CACHE_DIR` | — | Terrain tile cache directory (default: `/app/.splat_tiles`) |
 | `TILE_CACHE_GB` | — | Maximum terrain tile cache size in GB (default: `2.0`) |
-| `TRY_RATE_LIMIT_PER_HOUR` | — | Max `/try` simulations per IP per hour (default: `6`) |
+| `TRY_RATE_LIMIT_PER_HOUR` | — | Max `/try` simulations per IP per hour (default: `3`) |
 | `TRY_MAX_RADIUS_KM` | — | Coverage radius cap for `/try` simulations in km (default: `3.0`) |
 | `TRY_MAX_CONCURRENT` | — | Max simultaneous SPLAT! processes on `/try` (default: `2`) |
 
@@ -284,6 +342,8 @@ graph TD
 ### RF Propagation Model (SPLAT! + ITM)
 Uses the **Irregular Terrain Model (ITM / Longley-Rice)** — path loss over irregular terrain, accounting for diffraction, ground reflections, and atmospheric bending.
 - **Model**: `olditm` (Standard ITM, preferred for Meshtastic frequencies).
+- **Link budget**: Transmit power plus both antenna gains, minus path loss. Coverage maps assume a 2 dBi receiver; the Path Planner uses each node's own gain.
+- **Displayed area**: Where a device with the node's own sensitivity would hear it. The stored raster reaches lower (−150 dBm), so the Path Planner also finds links to more sensitive receivers.
 - **Auto-Invalidation**: If any RF-relevant field (lat, lon, hardware, antenna height, etc.) changes, the coverage cache is automatically marked stale and requires a re-run.
 
 ### Intelligent Clutter Modeling
@@ -315,6 +375,8 @@ docker compose exec backend alembic upgrade head   # apply all pending
 docker compose exec backend alembic current        # show current revision
 docker compose exec backend alembic history        # list all revisions
 ```
+
+**Coverage after upgrading to 0004:** stored coverage maps use an older signal scale and are discarded. Each one is computed again when it is next requested, or all at once with `POST /api/coverage/recompute_all`.
 
 **Existing deployments** upgrading from a pre-Alembic version should stamp the database first:
 ```bash

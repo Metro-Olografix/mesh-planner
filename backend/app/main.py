@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from app.config import settings
 from app.database import AsyncSessionLocal, engine
 from app.services.hardware_seed import seed_hardware
+from app.utils.privacy import check_privacy_secret
 from app.api import coverage, events, hardware, nodes, pathfinder, try_coverage
 import app.models  # noqa: F401 — registers models with Base.metadata
 
@@ -23,12 +24,14 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    check_privacy_secret()
     logger.info("Starting up — running migrations and seeding hardware profiles...")
     alembic_cfg = AlembicConfig("alembic.ini")
     loop = asyncio.get_running_loop()
     await loop.run_in_executor(None, partial(command.upgrade, alembic_cfg, "head"))
     async with AsyncSessionLocal() as db:
         await seed_hardware(db)
+    await coverage.reset_interrupted_runs()
     logger.info("Ready.")
     yield
     await engine.dispose()
