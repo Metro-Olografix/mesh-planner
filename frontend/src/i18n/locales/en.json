@@ -99,7 +99,8 @@
       "visible": "Visible",
       "computed": "Computed",
       "not_computed": "Not computed",
-      "computing": "Computing"
+      "computing": "Computing",
+      "failed": "Failed"
     },
     "messages": {
       "trigger_failed": "Failed to trigger coverage: {err}",

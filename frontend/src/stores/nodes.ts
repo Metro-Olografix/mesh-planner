@@ -93,9 +93,11 @@ export const useNodesStore = defineStore('nodes', () => {
   async function fetchCoverageStatus(id: string): Promise<string> {
     const res = await authFetch(`${BASE}/coverage/${id}/status`)
     const data = await res.json()
+    // While a run is queued the previous result is still there, marked as invalidated
+    const status = data.status === 'completed' && data.invalidated ? 'invalidated' : data.status
     const node = nodes.value.find(n => n.id === id)
-    if (node) node.coverage_status = data.invalidated ? 'invalidated' : data.status
-    return data.status
+    if (node) node.coverage_status = status
+    return status
   }
 
   function applyCoverageSSE(id: string, status: string) {

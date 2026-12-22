@@ -70,6 +70,9 @@
             <div class="text-muted" style="font-size:.72rem">
               {{ formatCoord(node.lat, uiStore.privacyMode) }}, {{ formatCoord(node.lon, uiStore.privacyMode) }} &nbsp;|&nbsp; {{ node.height_m }}m AGL
             </div>
+            <div v-if="!readOnly && node.coverage_status === 'failed'" class="text-danger" style="font-size:.72rem">
+              ⚠ {{ $t('node.messages.comp_failed') }}
+            </div>
           </div>
 
           <!-- Actions -->
@@ -78,7 +81,7 @@
               v-if="!readOnly"
               class="action-btn coverage-btn"
               :class="{ 'coverage-btn--active': visibleCoverage.has(node.id) }"
-              :title="visibleCoverage.has(node.id) ? 'Hide coverage' : 'Show coverage'"
+              :title="coverageAriaLabel(node)"
               :aria-label="coverageAriaLabel(node)"
               @click="onCoverageClick(node, $event)"
             >
@@ -115,11 +118,12 @@
 
     <!-- Legend (write-mode only — coverage controls are hidden in read-only) -->
     <div v-if="!readOnly" class="px-3 py-2 border-top bg-light" style="font-size:.75rem">
-      <div class="d-flex gap-3 text-muted" style="font-size:.7rem">
+      <div class="d-flex flex-wrap column-gap-3 text-muted" style="font-size:.7rem">
         <span>◉ {{ $t('node.legend.visible') }}</span>
         <span>◎ {{ $t('node.legend.computed') }}</span>
         <span>○ {{ $t('node.legend.not_computed') }}</span>
         <span>⏳ {{ $t('node.legend.computing') }}</span>
+        <span>⚠ {{ $t('node.legend.failed') }}</span>
       </div>
     </div>
   </div>
@@ -270,6 +274,11 @@ async function onCoverageClick(node: MeshNode, event: MouseEvent) {
     emit('toggleCoverage', node.id)
     return
   }
+  // A failed run is only retried on request
+  if (node.coverage_status === 'failed') {
+    await recompute(node)
+    return
+  }
   // Auto-trigger computation if not ready
   if (!node.coverage_status || node.coverage_status === 'none' || node.coverage_status === 'invalidated') {
     console.log('[coverage] triggering compute for', node.name)
@@ -346,6 +355,7 @@ function coverageLabel(node: MeshNode): string {
   if (props.visibleCoverage.has(node.id)) return '◉ ' + t('common.on')
   if (node.coverage_status === 'processing') return '⏳'
   if (node.coverage_status === 'completed') return '◎'
+  if (node.coverage_status === 'failed') return '⚠'
   return '○'
 }
 
@@ -353,6 +363,7 @@ function coverageAriaLabel(node: MeshNode): string {
   if (props.visibleCoverage.has(node.id)) return t('node.actions.hide_coverage')
   if (node.coverage_status === 'processing') return t('node.actions.computing_coverage', { name: node.name })
   if (node.coverage_status === 'completed') return t('node.actions.show_coverage')
+  if (node.coverage_status === 'failed') return t('node.actions.recompute_coverage')
   return t('node.actions.compute_show_coverage', { name: node.name })
 }
 </script>

@@ -99,7 +99,8 @@
       "visible": "Visibile",
       "computed": "Calcolato",
       "not_computed": "Non calcolato",
-      "computing": "In calcolo"
+      "computing": "In calcolo",
+      "failed": "Fallito"
     },
     "messages": {
       "trigger_failed": "Attivazione copertura fallita: {err}",
