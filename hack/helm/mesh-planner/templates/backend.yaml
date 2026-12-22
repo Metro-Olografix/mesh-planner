@@ -97,6 +97,15 @@ spec:
                   key: LOG_LEVEL
             - name: PUBLIC_ACCESS
               value: {{ .Values.publicAccess.enabled | quote }}
+            {{- if .Values.publicAccess.enabled }}
+            - name: PRIVACY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mesh-planner.name" . }}-secrets
+                  key: PRIVACY_SECRET
+            {{- end }}
+            - name: TRUSTED_PROXIES
+              value: {{ .Values.backend.trustedProxies | quote }}
             - name: CORS_ORIGINS
               valueFrom:
                 configMapKeyRef:
