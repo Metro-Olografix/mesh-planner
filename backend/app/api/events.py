@@ -29,14 +29,14 @@ async def sse_stream(request: Request, token: str | None = Query(None)):
     """
     user_sub: str | None = None
     if token:
-        user_sub = (await validate_token(token)).get("sub")
+        user_sub = (await validate_token(token))["sub"]
     elif not settings.public_access:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
 
-    authenticated = token is not None
+    authenticated = user_sub is not None
     queue = sse_manager.connect(user_sub)
     logger.debug("SSE client connected from %s", request.client)
 
@@ -85,7 +85,7 @@ async def recent_events(
 ):
     """Return the most recent node activity events, newest first."""
     visible = NodeEvent.visible_to.is_(None)
-    if user:
+    if user and user["sub"]:  # '' marks quarantined events
         visible = or_(visible, NodeEvent.visible_to == user["sub"])
     result = await db.execute(
         select(NodeEvent)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 
 from app.api import events
 from app.models.node_event import NodeEvent
@@ -77,3 +79,43 @@ async def test_stream_registers_the_token_subject(monkeypatch, token, received):
     await manager.broadcast("node_updated", {"id": "1"}, visible_to="alice")
     (queue,) = manager._subscribers
     assert queue.qsize() == received
+
+
+@pytest.mark.parametrize("token, name", [("alice", "n"), ("", None), (None, None)])
+async def test_stream_redacts_names_unless_token_was_validated(
+    monkeypatch, token, name
+):
+    async def validate(value):
+        return {"sub": value}
+
+    async def is_disconnected():
+        return False
+
+    manager = SSEManager()
+    monkeypatch.setattr(events, "sse_manager", manager)
+    monkeypatch.setattr(events, "validate_token", validate)
+    monkeypatch.setattr(events.settings, "public_access", True)
+    request = SimpleNamespace(client="test", is_disconnected=is_disconnected)
+    stream = (await events.sse_stream(request, token)).body_iterator
+    await manager.broadcast("node_updated", {"id": "1", "name": "n", "by": name or "b"})
+    message = json.loads((await anext(stream)).removeprefix("data: "))
+    await stream.aclose()
+    assert message["data"] == {"id": "1", "name": name, "by": name}
+
+
+async def test_empty_token_is_rejected_without_public_access(monkeypatch):
+    monkeypatch.setattr(events.settings, "public_access", False)
+    with pytest.raises(HTTPException) as exc:
+        await events.sse_stream(SimpleNamespace(client="test"), "")
+    assert exc.value.status_code == 401
+
+
+async def test_quarantined_events_are_visible_to_nobody(client, add_events):
+    await add_events("")
+    for user in ("alice", "", None):
+        client.user = user
+        assert (await client.get(URL)).json() == [], user
+    manager = SSEManager()
+    queues = [manager.connect(user) for user in ("alice", "", None)]
+    await manager.broadcast("node_updated", {"id": "1"}, visible_to="")
+    assert [q.qsize() for q in queues] == [0, 0, 0]

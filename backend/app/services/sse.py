@@ -11,7 +11,7 @@ class SSEManager:
     def connect(self, user_sub: str | None = None) -> asyncio.Queue:
         """Register a client. user_sub is None for unauthenticated clients."""
         q: asyncio.Queue = asyncio.Queue()
-        self._subscribers[q] = user_sub
+        self._subscribers[q] = user_sub or None  # '' is never a valid subject
         return q
 
     def disconnect(self, q: asyncio.Queue) -> None:
