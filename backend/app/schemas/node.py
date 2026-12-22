@@ -27,7 +27,7 @@ class NodeCreate(BaseModel):
     height_m: float = Field(ge=0.1, default=2.0)
     status: NodeStatus = NodeStatus.planned
     hardware_id: str
-    antenna_gain_dbi: Optional[float] = None
+    antenna_gain_dbi: Optional[float] = Field(None, ge=-30)
     sim_radius_km: float = Field(ge=1, le=100, default=10.0)
     environment: str = "auto"
     lora_preset: str = "MEDIUM_FAST"
@@ -44,7 +44,7 @@ class NodeUpdate(BaseModel):
     height_m: Optional[float] = Field(None, ge=0.1)
     status: Optional[NodeStatus] = None
     hardware_id: Optional[str] = None
-    antenna_gain_dbi: Optional[float] = None
+    antenna_gain_dbi: Optional[float] = Field(None, ge=-30)
     sim_radius_km: Optional[float] = Field(None, ge=1, le=100)
     environment: Optional[str] = None
     lora_preset: Optional[str] = None

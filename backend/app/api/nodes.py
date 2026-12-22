@@ -12,6 +12,7 @@ from app.access import accessible_nodes_clause, can_access_node, event_audience
 from app.auth import get_current_user, get_display_name, get_optional_user
 from app.database import get_db
 from app.models.coverage_cache import CoverageCache
+from app.models.hardware_profile import HardwareProfile
 from app.models.node import Node, NodeStatus
 from app.models.node_event import NodeEvent
 from app.schemas.node import NodeCreate, NodeOut, NodePublicOut, NodeUpdate
@@ -42,15 +43,27 @@ _LOAD_OPTIONS = (
 )
 
 
-async def _load_node(db: AsyncSession, node_id: UUID, user_sub: str | None) -> Node:
-    """Load a node, raising 404 if it is missing or someone else's draft."""
-    result = await db.execute(
-        select(Node).where(Node.id == node_id).options(*_LOAD_OPTIONS)
-    )
+async def _load_node(
+    db: AsyncSession, node_id: UUID, user_sub: str | None, for_update: bool = False
+) -> Node:
+    """Load a node, raising 404 if it is missing or someone else's draft.
+
+    With for_update the row stays locked until commit, so that the access check
+    still holds when the change is written.
+    """
+    query = select(Node).where(Node.id == node_id).options(*_LOAD_OPTIONS)
+    if for_update:
+        query = query.with_for_update()
+    result = await db.execute(query)
     node = result.scalar_one_or_none()
     if not node or not can_access_node(node, user_sub):
         raise HTTPException(status_code=404, detail="Node not found")
     return node
+
+
+async def _check_hardware(db: AsyncSession, hardware_id: str) -> None:
+    if await db.get(HardwareProfile, hardware_id) is None:
+        raise HTTPException(status_code=422, detail="Unknown hardware_id")
 
 
 def _serialize(node: Node) -> NodeOut:
@@ -107,6 +120,7 @@ async def create_node(
     user: dict = Depends(get_current_user),
 ):
     by = await get_display_name(user["_access_token"], user)
+    await _check_hardware(db, payload.hardware_id)
     logger.info("Creating node '%s' by %s", payload.name, by)
     # The event below needs the ID before the column default would set it
     node = Node(id=uuid4(), **payload.model_dump(), created_by=user["sub"])
@@ -121,15 +135,17 @@ async def create_node(
             visible_to=audience,
         )
     )
-    await db.commit()
+    await db.flush()
     node = await _load_node(db, node.id, user["sub"])
+    response = _serialize(node)
+    await db.commit()
     logger.info("Node created: id=%s name='%s' by=%s", node.id, node.name, by)
     await sse_manager.broadcast(
         "node_created",
         {"id": str(node.id), "name": node.name, "by": by},
         visible_to=audience,
     )
-    return _serialize(node)
+    return response
 
 
 @router.get("/{node_id}")
@@ -152,13 +168,16 @@ async def update_node(
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    node = await _load_node(db, node_id, user["sub"])
+    # May call the identity provider, so do it before locking the row
+    by = await get_display_name(user["_access_token"], user)
+    node = await _load_node(db, node_id, user["sub"], for_update=True)
     update_data = payload.model_dump(exclude_unset=True)
     if update_data.get("status") == NodeStatus.draft and node.created_by != user["sub"]:
         raise HTTPException(
             status_code=403, detail="Only the node's creator can make it a draft"
         )
-    by = await get_display_name(user["_access_token"], user)
+    if "hardware_id" in update_data:
+        await _check_hardware(db, update_data["hardware_id"])
     logger.info(
         "Updating node %s ('%s') by %s — fields: %s",
         node_id,
@@ -191,8 +210,13 @@ async def update_node(
             visible_to=audience,
         )
     )
+    await db.flush()
+    if "hardware_id" in update_data:
+        await db.refresh(node, ["hardware"])
+    # Serialize while the row is locked: after the commit someone else may change
+    # the node to a state this user must not see
+    response = _serialize(node)
     await db.commit()
-    node = await _load_node(db, node_id, user["sub"])
     await sse_manager.broadcast(
         "node_updated",
         {"id": str(node.id), "name": node.name, "by": by},
@@ -206,7 +230,7 @@ async def update_node(
             {"id": str(node.id), "name": previous_name, "by": by},
             exclude=audience,
         )
-    return _serialize(node)
+    return response
 
 
 @router.delete("/{node_id}", status_code=204)
@@ -215,10 +239,11 @@ async def delete_node(
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    node = await _load_node(db, node_id, user["sub"])
+    # May call the identity provider, so do it before locking the row
+    by = await get_display_name(user["_access_token"], user)
+    node = await _load_node(db, node_id, user["sub"], for_update=True)
     name = node.name
     audience = event_audience(node)
-    by = await get_display_name(user["_access_token"], user)
     logger.info("Deleting node %s ('%s') by %s", node_id, name, by)
     db.add(
         NodeEvent(

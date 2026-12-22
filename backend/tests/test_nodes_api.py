@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import uuid
-from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import event, select
+from sqlalchemy.exc import InvalidRequestError
 
+from app.api.nodes import _load_node
 from app.models.coverage_cache import CoverageCache
 from app.models.node import Node
 from app.models.node_event import NodeEvent
@@ -97,12 +98,10 @@ async def test_draft_is_hidden_from_anonymous(client, create, monkeypatch):
 @pytest.mark.parametrize("method", ["PATCH", "DELETE"])
 @pytest.mark.parametrize("missing", [False, True])
 async def test_writing_someone_elses_draft_is_404_without_side_effects(
-    client, create, stored_events, listeners, monkeypatch, method, missing
+    client, create, stored_events, listeners, method, missing
 ):
     draft = await create(status="draft", name="secret")
     listeners.drain()
-    display_name = AsyncMock(return_value="bob")
-    monkeypatch.setattr("app.api.nodes.get_display_name", display_name)
 
     client.user = "bob"
     target = uuid.uuid4() if missing else draft
@@ -110,7 +109,6 @@ async def test_writing_someone_elses_draft_is_404_without_side_effects(
     resp = await client.request(method, f"/api/nodes/{target}", json=body)
     # Same answer as for an unknown node, so drafts cannot be probed
     assert (resp.status_code, resp.json()) == (404, {"detail": "Node not found"})
-    display_name.assert_not_awaited()
     assert listeners.drain() == everyone()
     assert len(await stored_events()) == 1
 
@@ -209,6 +207,50 @@ async def test_null_is_rejected_for_every_not_null_field(client, create):
     assert (await client.get(f"/api/nodes/{node_id}")).json() == before
 
 
+@pytest.mark.parametrize("gain, status", [(-30, 200), (-30.1, 422), (None, 200)])
+async def test_antenna_gain_lower_bound(client, create, node_payload, gain, status):
+    node_id = await create(antenna_gain_dbi=3)
+    body = {"antenna_gain_dbi": gain}
+    resp = await client.patch(f"/api/nodes/{node_id}", json=body)
+    assert resp.status_code == status
+    resp = await client.post("/api/nodes/", json=node_payload(**body))
+    assert resp.status_code == (201 if status == 200 else status)
+
+
+async def test_existing_out_of_range_gain_stays_readable(
+    client, create, session_factory
+):
+    node_id = await create()
+    async with session_factory() as db:
+        (await db.get(Node, uuid.UUID(node_id))).antenna_gain_dbi = -99
+        await db.commit()
+    resp = await client.get(f"/api/nodes/{node_id}")
+    assert (resp.status_code, resp.json()["antenna_gain_dbi"]) == (200, -99)
+
+
+async def test_changing_hardware_returns_the_new_profile(client, create):
+    node_id = await create(hardware_id="hw-137")
+    resp = await client.patch(f"/api/nodes/{node_id}", json={"hardware_id": "hw-120"})
+    assert resp.status_code == 200
+    assert resp.json()["hardware"]["id"] == resp.json()["hardware_id"] == "hw-120"
+
+
+async def test_unknown_hardware_is_rejected(
+    client, create, node_payload, stored_events
+):
+    node_id = await create()
+    body = {"hardware_id": "nope"}
+    create_resp = await client.post("/api/nodes/", json=node_payload(**body))
+    update_resp = await client.patch(f"/api/nodes/{node_id}", json=body)
+    for resp in (create_resp, update_resp):
+        assert (resp.status_code, resp.json()) == (
+            422,
+            {"detail": "Unknown hardware_id"},
+        )
+    assert len((await client.get("/api/nodes/")).json()) == 1
+    assert len(await stored_events()) == 1
+
+
 async def test_geotiff_is_never_loaded(client, create, session_factory):
     node_id = await create()
     async with session_factory() as db:
@@ -219,6 +261,10 @@ async def test_geotiff_is_never_loaded(client, create, session_factory):
         )
         await db.commit()
         engine = db.bind.sync_engine
+    async with session_factory() as db:
+        node = await _load_node(db, uuid.UUID(node_id), "alice")
+        with pytest.raises(InvalidRequestError, match="raiseload"):
+            node.coverage.geotiff
 
     statements = []
 
