@@ -133,6 +133,7 @@ BAD_JWKS = pytest.mark.parametrize(
         httpx.Response(200, content=b"not json"),
         httpx.Response(200, json={"keys": []}),
         httpx.Response(200, json={"keys": [{"kty": "EC", "kid": "ec"}]}),
+        httpx.Response(200, json={"keys": [{"kty": "RSA", "key_ops": []}]}),
         httpx.Response(200, json=["unexpected"]),
     ],
 )
@@ -226,7 +227,8 @@ async def test_no_signing_key_at_all_is_503(provider):
 
 
 @pytest.mark.parametrize(
-    "marks", [{"use": "enc"}, {"alg": "RSA-OAEP"}, {"key_ops": ["encrypt"]}]
+    "marks",
+    [{"use": "enc"}, {"alg": "RSA-OAEP"}, {"key_ops": ["encrypt"]}, {"key_ops": []}],
 )
 async def test_kid_of_an_rsa_key_for_another_purpose_is_rejected(provider, marks):
     provider.publish("new", "old")

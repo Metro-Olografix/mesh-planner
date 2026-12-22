@@ -81,7 +81,7 @@ def _can_verify_rs256(jwk: dict) -> bool:
         jwk.get("kty") == "RSA"
         and jwk.get("use") in (None, "sig")
         and jwk.get("alg") in (None, "RS256")
-        and "verify" in (jwk.get("key_ops") or ["verify"])
+        and (jwk.get("key_ops") is None or "verify" in jwk["key_ops"])
     )
 
 
