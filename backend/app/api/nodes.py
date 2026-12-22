@@ -66,28 +66,34 @@ async def _check_hardware(db: AsyncSession, hardware_id: str) -> None:
         raise HTTPException(status_code=422, detail="Unknown hardware_id")
 
 
+def _coverage_status(node: Node) -> str | None:
+    cov = node.coverage
+    if cov is None:
+        return None
+    # An active run is reported as such even if its result will be discarded
+    if cov.invalidated and cov.status != "processing":
+        return "invalidated"
+    return cov.status
+
+
 def _serialize(node: Node) -> NodeOut:
-    cov_status: str | None = None
-    if node.coverage:
-        cov_status = (
-            "invalidated" if node.coverage.invalidated else node.coverage.status
-        )
-    return NodeOut.model_validate({**node.__dict__, "coverage_status": cov_status})
+    return NodeOut.model_validate(
+        {
+            **node.__dict__,
+            "coverage_status": _coverage_status(node),
+            "coverage_computed_at": node.coverage and node.coverage.computed_at,
+        }
+    )
 
 
 def _serialize_public(node: Node) -> NodePublicOut:
-    cov_status: str | None = None
-    if node.coverage:
-        cov_status = (
-            "invalidated" if node.coverage.invalidated else node.coverage.status
-        )
     fuzzed_lat, fuzzed_lon = fuzz_coords(node.lat, node.lon, str(node.id))
     return NodePublicOut.model_validate(
         {
             **node.__dict__,
             "lat": fuzzed_lat,
             "lon": fuzzed_lon,
-            "coverage_status": cov_status,
+            "coverage_status": _coverage_status(node),
         }
     )
 

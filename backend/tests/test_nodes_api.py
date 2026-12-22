@@ -301,6 +301,28 @@ async def test_real_rf_change_invalidates_coverage(
     assert resp.json()["coverage_status"] == "invalidated"
 
 
+async def test_edit_during_a_run_still_reports_processing(
+    client, create, add_coverage, session_factory
+):
+    node_id = await create()
+    await add_coverage(node_id, "processing")
+    resp = await client.patch(f"/api/nodes/{node_id}", json={"height_m": 9})
+    assert resp.json()["coverage_status"] == "processing"
+    async with session_factory() as db:
+        cache = (await db.execute(select(CoverageCache))).scalar_one()
+    assert cache.invalidated
+
+
+async def test_coverage_revision_is_returned(client, create):
+    node_id = await create()
+    url = f"/api/nodes/{node_id}"
+    assert (await client.get(url)).json()["coverage_computed_at"] is None
+    await client.post(f"/api/coverage/{node_id}/compute")
+    first = (await client.get(url)).json()["coverage_computed_at"]
+    await client.post(f"/api/coverage/{node_id}/compute")
+    assert None is not first != (await client.get(url)).json()["coverage_computed_at"]
+
+
 async def test_lora_preset_keeps_coverage(client, create, add_coverage):
     node_id = await create()
     await add_coverage(node_id, "completed")

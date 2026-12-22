@@ -90,6 +90,8 @@ class NodeOut(BaseModel):
     updated_at: datetime
     hardware: HardwareProfileOut
     coverage_status: Optional[str] = None
+    # Changes with every new raster, so clients can tell theirs is outdated
+    coverage_computed_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 
