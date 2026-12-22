@@ -188,13 +188,18 @@ async def update_node(
 
     previous_name = node.name
     was_public = event_audience(node) is None
+    # Clients may send every field on save, so compare with the stored values
+    rf_changed = any(
+        getattr(node, key) != update_data[key]
+        for key in update_data.keys() & _RF_FIELDS
+    )
     for key, value in update_data.items():
         setattr(node, key, value)
     audience = event_audience(node)
     node.updated_at = datetime.utcnow()
 
     # Invalidate coverage if RF-relevant params changed
-    if update_data.keys() & _RF_FIELDS and node.coverage:
+    if rf_changed and node.coverage:
         logger.info(
             "RF-relevant fields changed for node %s — invalidating coverage cache",
             node_id,

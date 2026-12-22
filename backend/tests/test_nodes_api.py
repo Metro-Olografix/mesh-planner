@@ -13,6 +13,7 @@ from app.api.nodes import _load_node
 from app.models.coverage_cache import CoverageCache
 from app.models.node import Node
 from app.models.node_event import NodeEvent
+from app.schemas.node import NodeUpdate
 from app.services.sse import sse_manager
 
 pytestmark = pytest.mark.asyncio
@@ -249,6 +250,56 @@ async def test_unknown_hardware_is_rejected(
         )
     assert len((await client.get("/api/nodes/")).json()) == 1
     assert len(await stored_events()) == 1
+
+
+@pytest.fixture
+def add_coverage(session_factory):
+    async def _add(node_id: str, status: str = "completed") -> None:
+        async with session_factory() as db:
+            db.add(CoverageCache(node_id=uuid.UUID(node_id), status=status))
+            await db.commit()
+
+    return _add
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+@pytest.mark.parametrize("gain", [None, 5.5])
+async def test_rename_with_all_fields_sent_keeps_coverage(
+    client, create, add_coverage, status, gain
+):
+    fields = {"lat": 42.123456789, "antenna_gain_dbi": gain, "sim_radius_km": 12}
+    node_id = await create(**fields)
+    await add_coverage(node_id, status)
+    node = (await client.get(f"/api/nodes/{node_id}")).json()
+    body = {key: node[key] for key in NodeUpdate.model_fields} | {"name": "renamed"}
+    resp = await client.patch(f"/api/nodes/{node_id}", json=body)
+    assert resp.status_code == 200
+    assert (resp.json()["name"], resp.json()["coverage_status"]) == ("renamed", status)
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"lat": 42.36},
+        {"lon": 14.41},
+        {"height_m": 6},
+        {"hardware_id": "hw-120"},
+        {"antenna_gain_dbi": None},
+        {"sim_radius_km": 11},
+        {"environment": "urban"},
+        {"lora_preset": "LONG_FAST"},
+        {"high_resolution": False},
+    ],
+    ids=lambda change: next(iter(change)),
+)
+async def test_real_rf_change_invalidates_coverage(
+    client, create, add_coverage, status, change
+):
+    node_id = await create(antenna_gain_dbi=5)
+    await add_coverage(node_id, status)
+    resp = await client.patch(f"/api/nodes/{node_id}", json=change)
+    assert resp.json()["coverage_status"] == "invalidated"
 
 
 async def test_geotiff_is_never_loaded(client, create, session_factory):
