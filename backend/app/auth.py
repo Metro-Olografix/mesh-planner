@@ -48,7 +48,10 @@ async def _get_discovery() -> dict:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
-                _discovery_cache = resp.json()
+                discovery = resp.json()
+            if not isinstance(discovery, dict) or "jwks_uri" not in discovery:
+                raise ValueError("discovery document has no jwks_uri")
+            _discovery_cache = discovery
             logger.info("OIDC discovery document fetched successfully")
         except httpx.ConnectTimeout:
             logger.error(
@@ -175,10 +178,19 @@ async def get_display_name(token: str, payload: dict) -> str:
 async def validate_token(token: str) -> dict[str, Any]:
     """
     Validate a JWT and return the decoded payload.
-    Raises HTTP 401 on any validation failure.
+    Raises HTTP 401 on any validation failure, or 503 if no signing keys could be
+    obtained yet, since the token may well be valid.
     """
     try:
         jwks_dict = await _get_jwks()
+    except Exception as exc:
+        # _get_discovery / _fetch_jwks have already logged the cause
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Identity provider unavailable, please try again later",
+        ) from exc
+
+    try:
         jwks_set = PyJWKSet.from_dict(jwks_dict)
 
         # Select the signing key via the kid header (standard in OIDC RS256 tokens)
@@ -218,9 +230,11 @@ async def validate_token(token: str) -> dict[str, Any]:
             decode_kwargs["options"] = decode_options
 
         payload = jwt.decode(token, signing_key, **decode_kwargs)
+        if not payload.get("sub"):
+            raise InvalidTokenError("missing or empty sub claim")
         # Stash the raw token so callers can use it for UserInfo lookups
         payload["_access_token"] = token
-        logger.debug("JWT validated for sub=%s", payload.get("sub", "?"))
+        logger.debug("JWT validated for sub=%s", payload["sub"])
         return payload
     except InvalidTokenError as exc:
         logger.warning("JWT validation failed (%s): %s", type(exc).__name__, exc)
@@ -241,7 +255,8 @@ async def get_optional_user(
 ) -> dict[str, Any] | None:
     """
     Returns the authenticated user, or None for unauthenticated requests when
-    PUBLIC_ACCESS is enabled. Raises 401 when PUBLIC_ACCESS is disabled.
+    PUBLIC_ACCESS is enabled. Raises 401 when PUBLIC_ACCESS is disabled, and 503
+    in both cases if the token could not be checked.
     """
     if credentials is None:
         if settings.public_access:
@@ -252,7 +267,7 @@ async def get_optional_user(
         )
     try:
         return await validate_token(credentials.credentials)
-    except HTTPException:
-        if settings.public_access:
+    except HTTPException as exc:
+        if settings.public_access and exc.status_code == status.HTTP_401_UNAUTHORIZED:
             return None
         raise
