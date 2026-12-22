@@ -107,8 +107,10 @@
       "still_computing": "Il calcolo della copertura è in corso, attendere...",
       "recompute_failed": "Ricalcolo copertura fallito: {err}",
       "comp_failed": "Il calcolo della copertura è fallito per questo nodo",
+      "comp_outdated": "Il nodo è stato modificato durante il calcolo. Ricalcola la copertura.",
       "comp_timeout": "Il calcolo della copertura è andato in timeout",
-      "edit_node_gone": "Il nodo che stavi modificando non è più disponibile."
+      "edit_node_gone": "Il nodo che stavi modificando non è più disponibile.",
+      "save_failed": "Salvataggio del nodo fallito: {err}"
     }
   },
   "path": {

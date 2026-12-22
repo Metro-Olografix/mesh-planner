@@ -130,11 +130,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, type Directive } from 'vue'
+import { ref, computed, watch, onUnmounted, type Directive } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { HardwareProfile, MeshNode, NodeCreate, NodeUpdate } from '../types'
 import NodeForm from './NodeForm.vue'
-import { useNodesStore } from '../stores/nodes'
+import { ApiError, useNodesStore } from '../stores/nodes'
 import { useUIStore } from '../stores/ui'
 import { formatCoord } from '../utils/privacy'
 
@@ -216,8 +216,14 @@ watch(
   },
 )
 
+// Reads the store because props are only updated on the next render
 function isListed(id: string) {
-  return props.nodes.some(n => n.id === id)
+  return store.nodes.some(n => n.id === id)
+}
+
+/** The node was deleted or became private: the store has removed it already. */
+function isGone(id: string, err: unknown) {
+  return (err instanceof ApiError && err.status === 404) || !isListed(id)
 }
 
 function addNew() {
@@ -239,10 +245,14 @@ function startEdit(node: MeshNode) {
 
 async function onSave(payload: NodeCreate | NodeUpdate) {
   const wasNew = !editingNode.value
-  if (editingNode.value) {
-    await store.updateNode(editingNode.value.id, payload as NodeUpdate)
-  } else {
-    await store.createNode(payload as NodeCreate)
+  const id = editingNode.value?.id
+  try {
+    if (id) await store.updateNode(id, payload as NodeUpdate)
+    else await store.createNode(payload as NodeCreate)
+  } catch (err) {
+    // If the node is gone, the watcher above closes the form and says so
+    if (!id || !isGone(id, err)) uiStore.showToast(t('node.messages.save_failed', { err }), 'danger')
+    return
   }
   showForm.value = false
   editingNode.value = null
@@ -287,11 +297,13 @@ async function onCoverageClick(node: MeshNode, event: MouseEvent) {
       console.log('[coverage] compute triggered, starting poll for', node.name)
       pollUntilReady(node.id)
     } catch (err) {
+      if (isGone(node.id, err)) return
       console.error('[coverage] triggerCoverage failed for', node.name, err)
-      if (isListed(node.id)) uiStore.showToast(t('node.messages.trigger_failed', { err }), 'danger')
+      uiStore.showToast(t('node.messages.trigger_failed', { err }), 'danger')
     }
   } else if (node.coverage_status === 'processing') {
     console.log('[coverage] already processing', node.name)
+    if (!polls.has(node.id)) pollUntilReady(node.id)
     uiStore.showToast(t('node.messages.still_computing'), 'info')
   } else {
     console.log('[coverage] toggling on', node.name, 'status=', node.coverage_status)
@@ -310,45 +322,52 @@ async function recompute(node: MeshNode) {
     console.log('[coverage] invalidate+recompute triggered for', node.name)
     pollUntilReady(node.id)
   } catch (err) {
+    if (isGone(node.id, err)) return
     console.error('[coverage] invalidateAndRecompute failed for', node.name, err)
-    if (isListed(node.id)) uiStore.showToast(t('node.messages.recompute_failed', { err }), 'danger')
+    uiStore.showToast(t('node.messages.recompute_failed', { err }), 'danger')
   }
 }
 
-function pollUntilReady(id: string) {
-  let attempts = 0
+const polls = new Map<string, symbol>()   // id → its only active poll
+onUnmounted(() => polls.clear())
+
+async function pollUntilReady(id: string) {
+  const token = Symbol(id)
+  polls.set(id, token)   // replaces a poll still running for this node
   const maxAttempts = 60  // 2 min timeout
   console.log('[coverage] starting poll for', id)
-  const poll = setInterval(async () => {
-    attempts++
-    try {
-      const status = await store.fetchCoverageStatus(id)
-      if (!isListed(id)) {
-        clearInterval(poll)
-        return
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2000))
+      if (polls.get(id) !== token) return
+      let outdated = false
+      try {
+        const res = await store.fetchCoverageStatus(id)
+        // The node was edited during the run, so its result was discarded
+        outdated = res.status === 'failed' && !!res.invalidated
+      } catch (err) {
+        if (isGone(id, err)) return
+        console.error('[coverage] poll error for', id, err)
       }
-      console.log(`[coverage] poll #${attempts} for ${id}: status=${status}`)
+      if (polls.get(id) !== token) return
+      // The store may have a newer status than this response, received as an event
+      const status = store.nodes.find(n => n.id === id)?.coverage_status
+      console.log(`[coverage] poll #${attempt} for ${id}: status=${status}`)
+      if (status === 'processing' || status === 'pending') continue
       if (status === 'completed') {
-        clearInterval(poll)
-        // Only toggle on if not already shown (SSE may have done it first)
-        if (!props.visibleCoverage.has(id)) {
-          console.log('[coverage] completed, emitting toggleCoverage for', id)
-          emit('toggleCoverage', id)
-        }
+        if (!props.visibleCoverage.has(id)) emit('toggleCoverage', id)
       } else if (status === 'failed') {
-        clearInterval(poll)
-        console.error('[coverage] computation failed for', id)
-        uiStore.showToast(t('node.messages.comp_failed'), 'danger')
-      } else if (attempts >= maxAttempts) {
-        clearInterval(poll)
-        console.error('[coverage] poll timeout for', id)
-        uiStore.showToast(t('node.messages.comp_timeout'), 'warning')
+        if (outdated) uiStore.showToast(t('node.messages.comp_outdated'), 'warning')
+        else uiStore.showToast(t('node.messages.comp_failed'), 'danger')
       }
-    } catch (err) {
-      console.error('[coverage] poll error for', id, err)
-      clearInterval(poll)
+      // Any other status (e.g. invalidated by an edit) needs a new request from the user
+      return
     }
-  }, 2000)
+    console.error('[coverage] poll timeout for', id)
+    uiStore.showToast(t('node.messages.comp_timeout'), 'warning')
+  } finally {
+    if (polls.get(id) === token) polls.delete(id)
+  }
 }
 
 function coverageLabel(node: MeshNode): string {
