@@ -8,10 +8,10 @@ import json
 import httpx
 import jwt
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
-from jwt.algorithms import RSAAlgorithm
+from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
 from app import auth
 
@@ -23,12 +23,12 @@ KEYS = {
 }
 
 
-def token(kid: str, signer: str = "old") -> str:
+def token(kid: str | None, signer: str = "old") -> str:
     return jwt.encode(
         {"sub": "alice", "iss": ISSUER},
         KEYS[signer],
         algorithm="RS256",
-        headers={"kid": kid},
+        headers={"kid": kid} if kid else None,
     )
 
 
@@ -174,7 +174,19 @@ async def test_unusable_first_jwks_is_503(monkeypatch, provider, response):
     )
 
 
-@pytest.mark.parametrize("document", [{}, ["unexpected"], None])
+@pytest.mark.parametrize(
+    "document",
+    [
+        {},
+        ["unexpected"],
+        None,
+        *(
+            {"jwks_uri": uri}
+            for uri in (None, "", 5, "/jwks", "idp.test/jwks", "ftp://idp.test/jwks")
+        ),
+        {"jwks_uri": "https:///jwks"},
+    ],
+)
 async def test_malformed_discovery_is_503_and_not_cached(
     monkeypatch, provider, document
 ):
@@ -182,6 +194,32 @@ async def test_malformed_discovery_is_503_and_not_cached(
     await assert_unavailable_then_recovers(
         monkeypatch, provider, lambda: setattr(provider, "discovery", valid)
     )
+
+
+def publish_mixed_keys(provider, *, with_signing_key: bool) -> None:
+    """Publish an EC key and an RSA encryption key ahead of the signing key."""
+    ec_key = ec.generate_private_key(ec.SECP256R1()).public_key()
+    provider.publish("new", *(["old"] if with_signing_key else []))
+    keys = provider.response.json()["keys"]
+    keys[0]["use"] = "enc"
+    keys.insert(0, {**json.loads(ECAlgorithm.to_jwk(ec_key)), "kid": "ec"})
+    provider.response = httpx.Response(200, json={"keys": keys})
+
+
+async def test_kid_of_a_non_rsa_key_is_rejected(provider):
+    publish_mixed_keys(provider, with_signing_key=True)
+    await assert_rejected(token("ec"))
+    assert (await auth.validate_token(token("old")))["sub"] == "alice"
+
+
+async def test_token_without_kid_uses_the_first_rsa_signing_key(provider):
+    publish_mixed_keys(provider, with_signing_key=True)
+    assert (await auth.validate_token(token(None)))["sub"] == "alice"
+
+
+async def test_token_without_kid_is_rejected_if_no_key_fits(provider):
+    publish_mixed_keys(provider, with_signing_key=False)
+    await assert_rejected(token(None))
 
 
 @pytest.mark.parametrize("sub", [None, "", 5])

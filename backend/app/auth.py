@@ -49,8 +49,10 @@ async def _get_discovery() -> dict:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 discovery = resp.json()
-            if not isinstance(discovery, dict) or "jwks_uri" not in discovery:
-                raise ValueError("discovery document has no jwks_uri")
+            # Never cache an unusable document: it would outlive the outage
+            jwks_uri = httpx.URL(discovery["jwks_uri"])
+            if jwks_uri.scheme not in ("http", "https") or not jwks_uri.host:
+                raise ValueError(f"jwks_uri is not an absolute URL: {jwks_uri}")
             _discovery_cache = discovery
             logger.info("OIDC discovery document fetched successfully")
         except httpx.ConnectTimeout:
@@ -199,21 +201,17 @@ async def validate_token(token: str) -> dict[str, Any]:
         if kid:
             if kid not in {key.key_id for key in jwks_set.keys}:
                 jwks_set = PyJWKSet.from_dict(await _refetch_jwks(jwks_dict))
-            try:
-                signing_key = jwks_set[kid].key
-            except KeyError:
-                logger.warning("JWT kid=%s not found in JWKS", kid)
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid or expired token",
-                )
-        elif jwks_set.keys:
-            signing_key = jwks_set.keys[0].key
+            candidates = [key for key in jwks_set.keys if key.key_id == kid]
         else:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or expired token",
-            )
+            candidates = [
+                key for key in jwks_set.keys if key.public_key_use in (None, "sig")
+            ]
+        # The JWKS may also publish keys of other types, unusable for RS256
+        signing_key = next(
+            (key.key for key in candidates if key.key_type == "RSA"), None
+        )
+        if signing_key is None:
+            raise InvalidTokenError(f"no RSA signing key for kid={kid}")
 
         decode_options: dict[str, Any] = {}
         decode_kwargs: dict[str, Any] = {
