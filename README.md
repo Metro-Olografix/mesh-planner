@@ -86,6 +86,8 @@ helm upgrade mesh-planner hack/helm/mesh-planner \
   --values my-values.yaml
 ```
 
+> **Upgrade note:** existing deployments with `publicAccess.enabled: true` (`PUBLIC_ACCESS=true`) must set `publicAccess.privacySecret` (`PRIVACY_SECRET`) first, otherwise the chart does not render and the backend does not start. See [Privacy secret](#privacy-secret).
+
 ### Key chart values
 
 | Value | Default | Description |
@@ -183,7 +185,7 @@ openssl rand -hex 32
 ```
 
 - **Keep it stable.** Changing it moves all public markers, and each change reveals more about the real positions, because the different fuzzed points can be combined.
-- **Upgrading** from a version without this setting moves the public markers once.
+- **Upgrading** from a version without this setting: deployments with `PUBLIC_ACCESS=true` do not start until it is set, and the public markers move once.
 
 </details>
 
@@ -220,6 +222,10 @@ Results include a **shareable link** that encodes all settings as URL query para
 ### Trusted proxies
 
 The rate limit uses the address of the direct peer. `X-Forwarded-For` is only read when that peer is listed in `TRUSTED_PROXIES` (comma-separated IPs/CIDRs). Behind a reverse proxy it must be set, otherwise all visitors share one rate-limit bucket.
+
+Only IPs and strict CIDRs are accepted. `*`, hostnames, and CIDRs with host bits set (`10.0.0.1/8` instead of `10.0.0.0/8`) stop startup with an error.
+
+> ⚠️ Do not set uvicorn's `FORWARDED_ALLOW_IPS=*`. Uvicorn would then take the client address from `X-Forwarded-For` before the app sees it, so clients could spoof it again.
 
 - **Docker Compose:** leave it empty. The Vite dev server does not add `X-Forwarded-For`, so requests through port 5173 share one bucket either way, and trusting it would let clients send their own header.
 - **Helm:** `backend.trustedProxies` defaults to the private ranges `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, which suits an in-cluster ingress. Narrow it to the ingress controller's pod CIDR when other pods or hosts in those ranges can reach the backend directly, or when visitors have private addresses (LAN/VPN). Extend it if your pods use another range or a CDN or load balancer adds its own hop.

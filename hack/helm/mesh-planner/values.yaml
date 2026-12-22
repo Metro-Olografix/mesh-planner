@@ -25,6 +25,7 @@ backend:
   # The default suits an in-cluster ingress. Narrow it to the ingress controller's pod CIDR
   # when other hosts in these ranges can reach the backend, or when visitors have private
   # addresses (LAN/VPN). Empty = use the direct peer address.
+  # No "*", hostnames, or CIDRs with host bits set: the backend refuses to start.
   trustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
   resources: {}
   storage:
