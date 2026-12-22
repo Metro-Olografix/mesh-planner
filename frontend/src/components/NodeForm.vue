@@ -47,7 +47,7 @@
         <label class="form-label small mb-1">{{ $t('node.form.antenna_gain') }}</label>
         <input
           v-model.number="form.antenna_gain_dbi"
-          type="number" step="0.1"
+          type="number" step="0.1" min="-30"
           class="form-control form-control-sm"
           :placeholder="selectedHardware ? `default: ${selectedHardware.default_antenna_gain_dbi}` : 'dBi'"
         />
