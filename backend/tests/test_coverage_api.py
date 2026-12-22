@@ -320,9 +320,10 @@ async def test_negative_gain_is_simulated(client, create, get_cache, splat_stub)
 
 @pytest.mark.asyncio
 async def test_invalid_request_is_a_failure_and_does_not_stop_other_nodes(
-    client, create, get_cache, broadcasts
+    client, create, write, get_cache, broadcasts
 ):
-    bad = await create(antenna_gain_dbi=-500.0)
+    bad = await create()
+    await write(update(Node).values(antenna_gain_dbi=-500.0))
     good = await create()
     resp = await client.post("/api/coverage/recompute_all")
     assert resp.status_code == 202
