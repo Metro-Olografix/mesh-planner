@@ -225,10 +225,36 @@ The rate limit uses the address of the direct peer. `X-Forwarded-For` is only re
 
 Only IPs and strict CIDRs are accepted. `*`, hostnames, and CIDRs with host bits set (`10.0.0.1/8` instead of `10.0.0.0/8`) stop startup with an error.
 
-> ⚠️ Do not set uvicorn's `FORWARDED_ALLOW_IPS=*`. Uvicorn would then take the client address from `X-Forwarded-For` before the app sees it, so clients could spoof it again.
+`TRUSTED_PROXIES` is the only setting that matters here: the image starts uvicorn with `--no-proxy-headers`, so `FORWARDED_ALLOW_IPS` has no effect. Pass the same flag if you start uvicorn yourself.
 
 - **Docker Compose:** leave it empty. The Vite dev server does not add `X-Forwarded-For`, so requests through port 5173 share one bucket either way, and trusting it would let clients send their own header.
-- **Helm:** `backend.trustedProxies` defaults to the private ranges `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, which suits an in-cluster ingress. Narrow it to the ingress controller's pod CIDR when other pods or hosts in those ranges can reach the backend directly, or when visitors have private addresses (LAN/VPN). Extend it if your pods use another range or a CDN or load balancer adds its own hop.
+- **Helm:** `backend.trustedProxies` defaults to the private ranges `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, which suits an in-cluster ingress. Extend it if your pods use another range or a CDN or load balancer adds its own hop.
+
+With the Helm default, **any other pod that can reach the backend directly can choose the address it is rate-limited by**, by sending its own `X-Forwarded-For`. To prevent this:
+
+- **Narrow `backend.trustedProxies`** to the ingress controller's addresses, if they are fixed or in their own range. The cluster's pod CIDR is usually shared by all pods, so narrowing to it does not exclude the others. Also narrow it when visitors have private addresses (LAN/VPN), because those would be treated as proxies.
+- **Or restrict access with a NetworkPolicy** (needs a CNI that enforces them), so that only the ingress controller reaches the backend. Adjust the namespace and release name:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mesh-planner-backend
+  namespace: mesh-planner
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: mesh-planner
+      app.kubernetes.io/component: backend
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - port: 8000
+```
 
 </details>
 
