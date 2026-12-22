@@ -91,8 +91,12 @@ def startup(monkeypatch):
     async def seed(db):
         pass
 
+    async def reset():
+        pass
+
     monkeypatch.setattr("app.main.command.upgrade", lambda *a: ran.append("migrate"))
     monkeypatch.setattr("app.main.seed_hardware", seed)
+    monkeypatch.setattr("app.main.coverage.reset_interrupted_runs", reset)
     return ran
 
 

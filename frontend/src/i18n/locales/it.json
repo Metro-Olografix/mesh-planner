@@ -253,7 +253,9 @@
       "busy": "Il server è occupato con altre simulazioni. Riprova tra un minuto.",
       "failed": "La simulazione è fallita. Riprova.",
       "no_location": "Seleziona prima una posizione sulla mappa.",
-      "no_device": "Scegli un dispositivo."
+      "no_device": "Scegli un dispositivo.",
+      "devices": "Impossibile caricare l'elenco dei dispositivi.",
+      "retry": "Riprova"
     }
   }
 }

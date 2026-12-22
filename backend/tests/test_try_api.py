@@ -15,6 +15,7 @@ from starlette.requests import Request
 
 from app.api import try_coverage
 from app.api.try_coverage import _client_ip, _parse_trusted_proxies
+from app.auth import get_optional_user
 from app.config import settings
 from app.main import app as fastapi_app
 from app.services import clutter
@@ -150,3 +151,20 @@ def test_clutter_lookup_is_safe_in_parallel(monkeypatch):
             lambda lat: clutter.resolve_clutter_height("auto", lat, 0.0), lats
         )
         assert list(results) == lats
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("public", [False, True])
+async def test_device_catalogue_needs_no_login(client, monkeypatch, public):
+    # With the real authentication, which refuses guests unless access is public
+    fastapi_app.dependency_overrides.pop(get_optional_user)
+    monkeypatch.setattr(settings, "public_access", public)
+    resp = await client.get("/api/hardware/")
+    assert resp.status_code == 200
+    assert {hw["id"] for hw in resp.json()} == {"hw-120", "hw-137"}
+
+
+@pytest.mark.asyncio
+async def test_position_zero_is_accepted(client, splat_stub):
+    resp = await client.post("/api/try/simulate", json=BODY | {"lat": 0, "lon": 0})
+    assert resp.status_code == 200

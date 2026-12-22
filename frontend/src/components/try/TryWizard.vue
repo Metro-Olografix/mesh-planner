@@ -64,6 +64,10 @@
           :placeholder="$t('try.device.search_placeholder')"
         />
 
+        <div v-if="hwError" class="alert alert-warning py-2 small d-flex align-items-center gap-2">
+          <span class="flex-fill">{{ $t('try.errors.devices') }}</span>
+          <button class="btn btn-outline-secondary btn-sm" @click="loadHardware">{{ $t('try.errors.retry') }}</button>
+        </div>
         <div class="hw-list">
           <button
             v-for="hw in filteredHardware"
@@ -296,7 +300,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, nextTick } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { HardwareProfile } from '../../types'
 
@@ -327,13 +331,14 @@ const RECOMMENDED_IDS = ['heltec-v3', 'rak4631']
 // ── State ────────────────────────────────────────────────────────────────────
 const step = ref(1)
 const hardware = ref<HardwareProfile[]>([])
+const hwError = ref(false)
 const hwFilter = ref('')
 const computing = ref(false)
 const coverageReady = ref(false)
 const errorMsg = ref('')
 const computingStepIdx = ref(0)
 const copied = ref(false)
-const hasAutoRun = ref(false)
+let activeRun: AbortController | null = null   // the simulation being waited for
 
 const form = ref({
   hardware_id: props.initialHardwareId ?? 'heltec-v3',
@@ -434,23 +439,24 @@ async function copyLink() {
   }
 }
 
-// ── Auto-run when parent has set a location from URL params ──────────────────
-watch(() => props.pickedLat, (lat) => {
-  if (props.autoRun && lat !== undefined && !hasAutoRun.value) {
-    hasAutoRun.value = true
-    nextTick(() => runSimulation())
-  }
-})
-
 // ── Lifecycle ────────────────────────────────────────────────────────────────
-onMounted(async () => {
+async function loadHardware() {
+  hwError.value = false
   try {
     const res = await fetch('/api/hardware/')
-    if (res.ok) hardware.value = await res.json()
+    if (!res.ok) throw new Error(`${res.status}`)
+    hardware.value = await res.json()
   } catch {
-    // non-fatal
+    hwError.value = true
   }
+}
+
+onMounted(() => {
+  loadHardware()
+  if (props.autoRun) runSimulation()   // opened from a shared link
 })
+
+onUnmounted(cancelRun)
 
 // ── Actions ──────────────────────────────────────────────────────────────────
 function advance() {
@@ -458,8 +464,14 @@ function advance() {
   if (step.value < 4) step.value++
 }
 
+function cancelRun() {
+  const run = activeRun
+  activeRun = null   // first, so that the run knows it was superseded
+  run?.abort()
+}
+
 async function runSimulation() {
-  if (!props.pickedLat || !props.pickedLon) {
+  if (props.pickedLat === undefined || props.pickedLon === undefined) {
     errorMsg.value = t('try.errors.no_location')
     return
   }
@@ -468,6 +480,7 @@ async function runSimulation() {
     return
   }
 
+  cancelRun()
   errorMsg.value = ''
   step.value = 4
   computing.value = true
@@ -489,6 +502,7 @@ async function runSimulation() {
   }, 4000)
 
   const controller = new AbortController()
+  activeRun = controller
   const timeout = setTimeout(() => controller.abort(), 60_000)
 
   try {
@@ -506,6 +520,7 @@ async function runSimulation() {
       signal: controller.signal,
     })
 
+    if (activeRun !== controller) return
     if (res.status === 429) {
       errorMsg.value = t('try.errors.rate_limit', { limit: 3 })
       return
@@ -520,26 +535,30 @@ async function runSimulation() {
     }
 
     const buf = await res.arrayBuffer()
+    if (activeRun !== controller) return
     computingStepIdx.value = computingSteps.value.length - 1
     coverageReady.value = true
     emit('coverageReady', buf)
-  } catch (err: unknown) {
-    errorMsg.value = t('try.errors.failed')
+  } catch {
+    if (activeRun === controller) errorMsg.value = t('try.errors.failed')
   } finally {
     clearInterval(stepInterval)
     clearTimeout(timeout)
-    computing.value = false
+    if (activeRun === controller) {
+      activeRun = null
+      computing.value = false
+    }
   }
 }
 
 function reset() {
+  cancelRun()
   step.value = 1
   computing.value = false
   coverageReady.value = false
   errorMsg.value = ''
   computingStepIdx.value = 0
   copied.value = false
-  hasAutoRun.value = false
   emit('reset')
 }
 </script>

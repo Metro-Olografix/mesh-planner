@@ -253,7 +253,9 @@
       "busy": "The server is busy with other simulations. Please try again in a minute.",
       "failed": "The simulation failed. Please try again.",
       "no_location": "Please select a location on the map first.",
-      "no_device": "Please choose a device."
+      "no_device": "Please choose a device.",
+      "devices": "The device list could not be loaded.",
+      "retry": "Retry"
     }
   }
 }
