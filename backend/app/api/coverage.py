@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy import select
 
+from app.access import accessible_nodes_clause, can_access_node, event_audience
 from app.auth import get_current_user
 from app.config import settings
 from app.database import get_db, AsyncSessionLocal
@@ -36,79 +37,116 @@ _splat = Splat(
 )
 
 
-async def _get_node_with_coverage(db: AsyncSession, node_id: UUID) -> Node:
+async def _load_node(db: AsyncSession, node_id: UUID) -> Node | None:
     result = await db.execute(
         select(Node)
         .where(Node.id == node_id)
         .options(selectinload(Node.hardware), selectinload(Node.coverage))
     )
-    node = result.scalar_one_or_none()
-    if not node:
+    return result.scalar_one_or_none()
+
+
+async def _get_node_with_coverage(db: AsyncSession, node_id: UUID, user: dict) -> Node:
+    """Load a node, answering 404 if it is missing or someone else's draft."""
+    node = await _load_node(db, node_id)
+    if node is None or not can_access_node(node, user["sub"]):
         raise HTTPException(404, "Node not found")
     return node
 
 
-async def _run_splat(node_id: UUID) -> None:
-    """Background task: run SPLAT! and persist GeoTIFF to the coverage_cache table."""
-    async with AsyncSessionLocal() as db:
-        node = await _get_node_with_coverage(db, node_id)
-        hw = node.hardware
-        gain = (
-            node.antenna_gain_dbi
-            if node.antenna_gain_dbi is not None
-            else hw.default_antenna_gain_dbi
-        )
+def _raster_params(node: Node) -> tuple:
+    """The node fields a coverage raster depends on."""
+    return (
+        node.lat,
+        node.lon,
+        node.height_m,
+        node.hardware_id,
+        node.antenna_gain_dbi,
+        node.sim_radius_km,
+        node.environment,
+        node.high_resolution,
+    )
 
-        environment = getattr(node, "environment", "auto") or "auto"
-        clutter_m = resolve_clutter_height(environment, node.lat, node.lon)
+
+def _coverage_row(db: AsyncSession, node: Node) -> CoverageCache:
+    if node.coverage is None:
+        node.coverage = CoverageCache(id=uuid.uuid4(), node_id=node.id)
+        db.add(node.coverage)
+    return node.coverage
+
+
+async def _compute_coverage(db: AsyncSession, node: Node) -> bytes:
+    """Mark the node as processing, then run SPLAT! and return the GeoTIFF."""
+    _coverage_row(db, node).status = "processing"
+    await db.commit()
+
+    hw = node.hardware
+    gain = (
+        node.antenna_gain_dbi
+        if node.antenna_gain_dbi is not None
+        else hw.default_antenna_gain_dbi
+    )
+
+    # Both the WorldCover lookup and the SPLAT! subprocess block, so they run in
+    # a thread pool to keep the async event loop responsive.
+    loop = asyncio.get_running_loop()
+    environment = getattr(node, "environment", "auto") or "auto"
+    clutter_m = await loop.run_in_executor(
+        None, resolve_clutter_height, environment, node.lat, node.lon
+    )
+    logger.info(
+        "Node %s: environment=%s → clutter_height=%.1f m",
+        node.name,
+        environment,
+        clutter_m,
+    )
+
+    tx_height = max(node.height_m, 1.0)
+    if tx_height != node.height_m:
         logger.info(
-            "Node %s: environment=%s → clutter_height=%.1f m",
+            "Node %s: height %.2f m raised to %.1f m, the minimum for SPLAT!",
             node.name,
-            environment,
-            clutter_m,
+            node.height_m,
+            tx_height,
         )
 
-        high_res = getattr(node, "high_resolution", True)
-        req = CoveragePredictionRequest(
-            lat=node.lat,
-            lon=node.lon,
-            tx_height=node.height_m,
-            tx_power=hw.tx_power_dbm,
-            tx_gain=gain,
-            frequency_mhz=hw.frequency_mhz,
-            rx_height=1.5,
-            rx_gain=2.0,
-            signal_threshold=hw.rx_sensitivity_dbm,
-            clutter_height=clutter_m,
-            radius=(node.sim_radius_km or 10.0) * 1000,
-            colormap="plasma",
-            min_dbm=hw.rx_sensitivity_dbm,
-            max_dbm=hw.rx_sensitivity_dbm + COVERAGE_DYNAMIC_RANGE_DB,
-            high_resolution=high_res,
-        )
+    req = CoveragePredictionRequest(
+        lat=node.lat,
+        lon=node.lon,
+        tx_height=tx_height,
+        tx_power=hw.tx_power_dbm,
+        tx_gain=gain,
+        frequency_mhz=hw.frequency_mhz,
+        rx_height=1.5,
+        rx_gain=2.0,
+        signal_threshold=hw.rx_sensitivity_dbm,
+        clutter_height=clutter_m,
+        radius=(node.sim_radius_km or 10.0) * 1000,
+        colormap="plasma",
+        min_dbm=hw.rx_sensitivity_dbm,
+        max_dbm=hw.rx_sensitivity_dbm + COVERAGE_DYNAMIC_RANGE_DB,
+        high_resolution=getattr(node, "high_resolution", True),
+    )
+    return await loop.run_in_executor(None, _splat.coverage_prediction, req)
 
-        cache = node.coverage
-        if cache is None:
-            cache = CoverageCache(id=uuid.uuid4(), node_id=node_id)
-            db.add(cache)
 
-        cache.status = "processing"
-        await db.commit()
-
-        try:
-            # Run the blocking SPLAT! subprocess in a thread pool so the
-            # async event loop stays responsive during the computation.
-            loop = asyncio.get_running_loop()
-            geotiff = await loop.run_in_executor(None, _splat.coverage_prediction, req)
-            cache.geotiff = geotiff
+async def _store_result(node_id: UUID, params: tuple, geotiff: bytes | None) -> None:
+    """Persist and broadcast the outcome of a run; geotiff is None if it failed."""
+    # A new session, because the node may have changed while SPLAT! was running
+    async with AsyncSessionLocal() as db:
+        node = await _load_node(db, node_id)
+        if node is None:
+            logger.info("Node %s was deleted, coverage result discarded", node_id)
+            return
+        cache = _coverage_row(db, node)
+        cache.geotiff = geotiff
+        if geotiff is None:
+            cache.status = "failed"
+        else:
             cache.status = "completed"
             cache.computed_at = datetime.utcnow()
-            cache.invalidated = False
-            logger.info("Coverage computed for node %s", node_id)
-        except Exception as exc:
-            cache.status = "failed"
-            logger.error("SPLAT! failed for node %s: %s", node_id, exc)
-
+        # Also for failures, so that they are not retried until something changes
+        cache.invalidated = _raster_params(node) != params
         await db.commit()
         await sse_manager.broadcast(
             "coverage_updated",
@@ -117,7 +155,36 @@ async def _run_splat(node_id: UUID) -> None:
                 "name": node.name,
                 "status": cache.status,
             },
+            visible_to=event_audience(node),
         )
+
+
+async def _run_splat(node_id: UUID) -> None:
+    """Background task: run SPLAT! and persist GeoTIFF to the coverage_cache table.
+
+    Never raises, since that would skip the background tasks queued after it.
+    """
+    try:
+        geotiff = None
+        async with AsyncSessionLocal() as db:
+            node = await _load_node(db, node_id)
+            if node is None:
+                logger.info("Node %s no longer exists, coverage skipped", node_id)
+                return
+            params = _raster_params(node)
+            try:
+                geotiff = await _compute_coverage(db, node)
+                logger.info("Coverage computed for node %s", node_id)
+            except Exception as exc:
+                logger.error("SPLAT! failed for node %s: %s", node_id, exc)
+        try:
+            await _store_result(node_id, params, geotiff)
+        except Exception as exc:
+            # Do not leave the node in "processing" if only the raster is at fault
+            logger.error("Storing coverage failed for node %s: %s", node_id, exc)
+            await _store_result(node_id, params, None)
+    except Exception:
+        logger.exception("Coverage task failed for node %s", node_id)
 
 
 @router.post("/{node_id}/invalidate", status_code=200)
@@ -127,7 +194,7 @@ async def invalidate_coverage(
     user: dict = Depends(get_current_user),
 ):
     """Mark the coverage cache as invalidated, forcing a recompute on next request."""
-    node = await _get_node_with_coverage(db, node_id)
+    node = await _get_node_with_coverage(db, node_id, user)
     if node.coverage:
         node.coverage.invalidated = True
         await db.commit()
@@ -147,7 +214,7 @@ async def invalidate_and_recompute(
     user: dict = Depends(get_current_user),
 ):
     """Invalidate existing coverage and immediately enqueue a fresh SPLAT! computation."""
-    node = await _get_node_with_coverage(db, node_id)
+    node = await _get_node_with_coverage(db, node_id, user)
     if node.coverage:
         node.coverage.invalidated = True
         await db.commit()
@@ -164,7 +231,7 @@ async def trigger_coverage(
     user: dict = Depends(get_current_user),
 ):
     """Enqueue a SPLAT! coverage computation for a node."""
-    await _get_node_with_coverage(db, node_id)  # 404 if not found
+    await _get_node_with_coverage(db, node_id, user)  # 404 if not found
     background_tasks.add_task(_run_splat, node_id)
     return {"status": "queued", "node_id": str(node_id)}
 
@@ -175,7 +242,7 @@ async def coverage_status(
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    node = await _get_node_with_coverage(db, node_id)
+    node = await _get_node_with_coverage(db, node_id, user)
     if not node.coverage:
         return {"status": "none"}
     return {
@@ -192,7 +259,7 @@ async def get_geotiff(
     user: dict = Depends(get_current_user),
 ):
     """Stream the GeoTIFF coverage raster for a node."""
-    node = await _get_node_with_coverage(db, node_id)
+    node = await _get_node_with_coverage(db, node_id, user)
     if not node.coverage or not node.coverage.geotiff:
         raise HTTPException(404, "Coverage data not available — trigger /compute first")
     return StreamingResponse(
@@ -208,8 +275,12 @@ async def recompute_all_coverage(
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Invalidate and recompute coverage for ALL nodes."""
-    result = await db.execute(select(Node).options(selectinload(Node.coverage)))
+    """Invalidate and recompute coverage for all nodes the user can access."""
+    result = await db.execute(
+        select(Node)
+        .where(accessible_nodes_clause(user["sub"]))
+        .options(selectinload(Node.coverage))
+    )
     nodes = result.scalars().all()
     count = 0
     for n in nodes:
