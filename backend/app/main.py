@@ -31,6 +31,7 @@ async def lifespan(app: FastAPI):
     await loop.run_in_executor(None, partial(command.upgrade, alembic_cfg, "head"))
     async with AsyncSessionLocal() as db:
         await seed_hardware(db)
+    await coverage.reset_interrupted_runs()
     logger.info("Ready.")
     yield
     await engine.dispose()

@@ -38,7 +38,9 @@ async def engine():
                 await conn.execute(text(f'CREATE DATABASE "{name}"'))
         except OSError as exc:
             pytest.skip(f"PostgreSQL is not reachable: {exc}")
-        engine = create_async_engine(make_url(server_url).set(database=name))
+        # A database in the query string would override the scratch name
+        url = make_url(server_url).difference_update_query(["database", "dbname"])
+        engine = create_async_engine(url.set(database=name))
         try:
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
