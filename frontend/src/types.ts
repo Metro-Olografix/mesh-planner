@@ -37,6 +37,7 @@ export interface MeshNode {
   updated_at?: string
   hardware: HardwareProfile
   coverage_status: string | null
+  coverage_computed_at?: string | null   // changes with every new raster; absent for guests
 }
 
 export interface NodeCreate {

@@ -245,6 +245,12 @@ watch(
   (nodes: Array<{ id: string; name: string; status: string | null }>) => {
     for (const n of nodes) {
       if (!n.status || n.status === 'none') continue
+      if (n.status === 'invalidated') {
+        // Nothing is running: only close a job whose result was discarded
+        const job = uiStore.jobs.find(j => j.nodeId === n.id)
+        if (job?.status === 'processing' || job?.status === 'queued') uiStore.upsertJob(n.id, n.name, 'failed')
+        continue
+      }
       const jobStatus =
         n.status === 'processing' ? 'processing' :
         n.status === 'completed'  ? 'completed'  :
@@ -266,6 +272,14 @@ watch(
       uiStore.removeJob(id)
     }
   },
+)
+
+// Hide overlays that no longer describe their node: run failed, or parameters edited
+watch(
+  () => nodesStore.nodes
+    .filter(n => visibleCoverage.value.has(n.id) && !['completed', 'processing'].includes(n.coverage_status ?? ''))
+    .map(n => n.id),
+  (ids) => ids.forEach(toggleCoverage),
 )
 
 // Force privacy mode on for unauthenticated users in public-access mode

@@ -284,47 +284,50 @@ async function onCoverageClick(node: MeshNode, event: MouseEvent) {
     emit('toggleCoverage', node.id)
     return
   }
-  // A failed run is only retried on request
-  if (node.coverage_status === 'failed') {
-    await recompute(node)
+  if (node.coverage_status === 'completed') {
+    console.log('[coverage] toggling on', node.name)
+    emit('toggleCoverage', node.id)
     return
   }
-  // Auto-trigger computation if not ready
-  if (!node.coverage_status || node.coverage_status === 'none' || node.coverage_status === 'invalidated') {
-    console.log('[coverage] triggering compute for', node.name)
-    try {
-      await store.triggerCoverage(node.id)
-      console.log('[coverage] compute triggered, starting poll for', node.name)
-      pollUntilReady(node.id)
-    } catch (err) {
-      if (isGone(node.id, err)) return
-      console.error('[coverage] triggerCoverage failed for', node.name, err)
-      uiStore.showToast(t('node.messages.trigger_failed', { err }), 'danger')
-    }
-  } else if (node.coverage_status === 'processing') {
-    console.log('[coverage] already processing', node.name)
-    if (!polls.has(node.id)) pollUntilReady(node.id)
-    uiStore.showToast(t('node.messages.still_computing'), 'info')
-  } else {
-    console.log('[coverage] toggling on', node.name, 'status=', node.coverage_status)
-    emit('toggleCoverage', node.id)
-  }
+  await startRun(node, false)
 }
 
-async function recompute(node: MeshNode) {
-  console.log('[coverage] recompute', node.name, 'status=', node.coverage_status)
-  if (node.coverage_status === 'processing') {
-    uiStore.showToast(t('node.messages.still_computing'), 'info')
-    return
-  }
+function recompute(node: MeshNode) {
+  return startRun(node, true)
+}
+
+function coverageStatus(id: string) {
+  return store.nodes.find(n => n.id === id)?.coverage_status
+}
+
+const starting = new Set<string>()   // ids whose run is being requested
+
+/** Start a run, unless one is active. With force, also if the coverage is up to date. */
+async function startRun(node: MeshNode, force: boolean) {
+  const id = node.id
+  if (starting.has(id)) return
+  starting.add(id)
   try {
-    await store.invalidateAndRecompute(node.id)
-    console.log('[coverage] invalidate+recompute triggered for', node.name)
-    pollUntilReady(node.id)
+    // A new request would replace an active run, and runs started by others are not announced
+    if (coverageStatus(id) !== 'processing') await store.fetchCoverageStatus(id)
+    const status = coverageStatus(id)
+    if (status === 'processing') {
+      if (!polls.has(id)) pollUntilReady(id)
+      uiStore.showToast(t('node.messages.still_computing'), 'info')
+    } else if (status === 'completed' && !force) {
+      if (!props.visibleCoverage.has(id)) emit('toggleCoverage', id)
+    } else {
+      console.log('[coverage] requesting run for', node.name, 'status=', status, 'force=', force)
+      if (force) await store.invalidateAndRecompute(id)
+      else await store.triggerCoverage(id)
+      pollUntilReady(id)
+    }
   } catch (err) {
-    if (isGone(node.id, err)) return
-    console.error('[coverage] invalidateAndRecompute failed for', node.name, err)
-    uiStore.showToast(t('node.messages.recompute_failed', { err }), 'danger')
+    if (isGone(id, err)) return
+    console.error('[coverage] run request failed for', node.name, err)
+    uiStore.showToast(t(force ? 'node.messages.recompute_failed' : 'node.messages.trigger_failed', { err }), 'danger')
+  } finally {
+    starting.delete(id)
   }
 }
 
@@ -340,27 +343,25 @@ async function pollUntilReady(id: string) {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 2000))
       if (polls.get(id) !== token) return
-      let outdated = false
       try {
-        const res = await store.fetchCoverageStatus(id)
-        // The node was edited during the run, so its result was discarded
-        outdated = res.status === 'failed' && !!res.invalidated
+        await store.fetchCoverageStatus(id)
       } catch (err) {
         if (isGone(id, err)) return
         console.error('[coverage] poll error for', id, err)
       }
       if (polls.get(id) !== token) return
       // The store may have a newer status than this response, received as an event
-      const status = store.nodes.find(n => n.id === id)?.coverage_status
+      const status = coverageStatus(id)
       console.log(`[coverage] poll #${attempt} for ${id}: status=${status}`)
       if (status === 'processing' || status === 'pending') continue
       if (status === 'completed') {
         if (!props.visibleCoverage.has(id)) emit('toggleCoverage', id)
+      } else if (status === 'invalidated') {
+        // The node was edited meanwhile: a new run needs a new request from the user
+        uiStore.showToast(t('node.messages.comp_outdated'), 'warning')
       } else if (status === 'failed') {
-        if (outdated) uiStore.showToast(t('node.messages.comp_outdated'), 'warning')
-        else uiStore.showToast(t('node.messages.comp_failed'), 'danger')
+        uiStore.showToast(t('node.messages.comp_failed'), 'danger')
       }
-      // Any other status (e.g. invalidated by an edit) needs a new request from the user
       return
     }
     console.error('[coverage] poll timeout for', id)

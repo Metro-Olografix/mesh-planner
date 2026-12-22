@@ -17,7 +17,6 @@ import GeoRasterLayer from 'georaster-layer-for-leaflet'
 import parseGeoraster from 'georaster'
 import type { HopInfo, MeshNode, PathResult } from '../types'
 import { useAuthStore } from '../stores/auth'
-import { useNodesStore } from '../stores/nodes'
 import { useUIStore } from '../stores/ui'
 import { formatCoord, fuzzCoords, offsetsRevision } from '../utils/privacy'
 
@@ -38,7 +37,6 @@ const emit = defineEmits<{
 }>()
 
 const authStore = useAuthStore()
-const nodesStore = useNodesStore()
 const uiStore = useUIStore()
 const { t } = useI18n()
 const mapEl = ref<HTMLElement>()
@@ -49,7 +47,7 @@ const rasters = new Map<string, any>()          // id → parsed raster, at its 
 const rasterLayers = new Map<string, any>()     // id → active Leaflet layer on map
 const loadingIds = ref(new Set<string>())        // ids currently being fetched
 const isLoadingCoverage = computed(() => loadingIds.value.size > 0)
-const loads = new Map<string, { version: number }>()   // id → load done or in flight
+const loads = new Map<string, { version: string | null }>()   // id → load done or in flight
 let hasAutoFit = false
 let fittedView: { center: L.LatLng; zoom: number } | null = null   // last view set by fitNodes
 
@@ -118,7 +116,7 @@ watch(() => props.nodes, (nodes) => {
 watch(() => props.pathResult, renderPath, { deep: true })
 // Watch a serialized snapshot so Vue correctly detects Set mutations
 watch(
-  () => [...props.visibleCoverage].sort().map(id => `${id}:${rasterVersion(id)}`).join(','),
+  () => [...props.visibleCoverage].sort().map(id => `${id}:${isComputed(id)}:${rasterVersion(id)}`).join(','),
   () => syncCoverage(),
 )
 watch(() => [uiStore.privacyMode, uiStore.privacyLocked, offsetsRevision.value], () => {
@@ -208,7 +206,17 @@ function renderPath() {
 }
 
 function rasterVersion(id: string) {
-  return nodesStore.rasterVersions[id] ?? 0
+  return props.nodes.find(n => n.id === id)?.coverage_computed_at ?? null
+}
+
+function isComputed(id: string) {
+  return props.nodes.some(n => n.id === id && n.coverage_status === 'completed')
+}
+
+function dropRaster(id: string) {
+  rasters.delete(id)
+  rasterLayers.get(id)?.remove()
+  rasterLayers.delete(id)
 }
 
 function syncCoverage() {
@@ -221,14 +229,12 @@ function syncCoverage() {
     if (desired.has(id)) continue
     loads.delete(id)
     loadingIds.value.delete(id)
-    rasters.delete(id)
-    rasterLayers.get(id)?.remove()
-    rasterLayers.delete(id)
+    dropRaster(id)
   }
 
   // Load what is not on the map or in flight yet, or was recomputed since
   for (const id of desired) {
-    if (loads.get(id)?.version !== rasterVersion(id)) loadRaster(id)
+    if (isComputed(id) && loads.get(id)?.version !== rasterVersion(id)) loadRaster(id)
   }
 }
 
@@ -242,6 +248,7 @@ async function loadRaster(id: string) {
     const res = await fetch(`/api/coverage/${id}/geotiff`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
+    if (res.status === 404 && !isSuperseded()) dropRaster(id)
     if (!res.ok) throw new Error(`${res.status}`)
     const raster = await parseGeoraster(await res.arrayBuffer())
     if (isSuperseded()) return
