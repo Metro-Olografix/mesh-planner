@@ -58,9 +58,17 @@ spec:
         app.kubernetes.io/component: backend
     spec:
       {{- include "mesh-planner.imagePullSecrets" . | nindent 6 }}
+      {{- with .Values.backend.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       initContainers:
         - name: wait-for-postgres
           image: {{ include "mesh-planner.image" .Values.postgresql.image }}
+          {{- with .Values.backend.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           command:
             - sh
             - -c
@@ -73,6 +81,10 @@ spec:
         - name: backend
           image: {{ include "mesh-planner.image" .Values.backend.image }}
           imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
+          {{- with .Values.backend.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           ports:
             - containerPort: {{ .Values.backend.service.port }}
           env:
@@ -115,6 +127,9 @@ spec:
                   name: {{ include "mesh-planner.name" . }}-config
                   key: CORS_ORIGINS
           volumeMounts:
+            # SPLAT! works in temporary directories; the root filesystem is read-only
+            - name: tmp
+              mountPath: /tmp
             - name: splat-tiles
               mountPath: /app/.splat_tiles
             {{- if .Values.backend.storage.customAssets.enabled }}
@@ -133,6 +148,8 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 10
       volumes:
+        - name: tmp
+          emptyDir: {}
         - name: splat-tiles
           persistentVolumeClaim:
             claimName: {{ include "mesh-planner.name" . }}-splat-tiles

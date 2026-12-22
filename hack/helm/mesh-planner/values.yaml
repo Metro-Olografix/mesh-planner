@@ -31,6 +31,21 @@ backend:
   # No "*", hostnames, or CIDRs with host bits set: the backend refuses to start.
   trustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
   resources: {}
+  # Meets the "restricted" Pod Security profile. fsGroup makes the volumes writable for
+  # the unprivileged user; volumes created by older root images are re-owned on first start.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
   storage:
     splatTiles:
       size: 10Gi

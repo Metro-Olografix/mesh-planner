@@ -1,5 +1,5 @@
 # ── Stage 1: build SPLAT! ─────────────────────────────────────────────────────
-FROM python:3.12-slim AS splat-builder
+FROM docker.io/library/python:3.12-slim AS splat-builder
 
 RUN apt-get update && apt-get install -y \
     build-essential \
@@ -22,7 +22,7 @@ RUN chmod +x build configure install utils/build utils/install && \
     printf "8\n4\n" | ./configure
 
 # ── Stage 2: runtime ──────────────────────────────────────────────────────────
-FROM python:3.12-slim
+FROM docker.io/library/python:3.12-slim
 
 RUN apt-get update && apt-get install -y \
     libbz2-dev \
@@ -44,6 +44,13 @@ RUN ln -s /app/srtm2sdf /app/srtm2sdf-hd
 COPY backend/app/ app/
 COPY backend/alembic.ini .
 COPY backend/alembic/ alembic/
+
+# Unprivileged user, so the pod can use the "restricted" Pod Security profile.
+# The app only writes to /tmp and to the tile cache / custom assets volumes.
+RUN groupadd --gid 10001 app && \
+    useradd --uid 10001 --gid app --home-dir /tmp --no-create-home app
+ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1
+USER 10001
 
 # X-Forwarded-For is handled by the app alone (TRUSTED_PROXIES)
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
