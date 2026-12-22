@@ -152,7 +152,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { NodeStatus, PathResult } from '../types'
 import { useNodesStore } from '../stores/nodes'
@@ -200,6 +200,22 @@ function clearResult() {
   emit('pathFound', null)
 }
 
+// Forget nodes that were deleted or became someone else's draft
+watch(
+  () => nodesStore.nodes.map(n => n.id),
+  (ids, oldIds) => {
+    const current = new Set(ids)
+    const removed = new Set(oldIds.filter(id => !current.has(id)))
+    if (removed.has(sourceId.value)) sourceId.value = ''
+    if (removed.has(destId.value)) destId.value = ''
+    if (result.value?.hops.some(h => h.node_id && removed.has(h.node_id))) {
+      result.value = null
+      pathComputedAt.value = 0
+      emit('pathFound', null)
+    }
+  },
+)
+
 function snrClass(snr: number): string {
   if (snr >= 10) return 'text-success'
   if (snr >= 0) return 'snr-marginal'
@@ -223,6 +239,7 @@ async function findPath() {
         exclude_statuses: allStatuses.filter(s => !includedStatuses.value.includes(s)),
       }),
     })
+    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
     result.value = await res.json()
     pathComputedAt.value = Date.now()
     emit('pathFound', result.value)

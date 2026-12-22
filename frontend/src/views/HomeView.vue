@@ -255,6 +255,19 @@ watch(
   { deep: true },
 )
 
+// Drop everything tied to a node that was deleted or became someone else's draft
+watch(
+  () => nodesStore.nodes.map(n => n.id),
+  (ids, oldIds) => {
+    const current = new Set(ids)
+    for (const id of oldIds.filter(id => !current.has(id))) {
+      if (selectedNodeId.value === id) selectedNodeId.value = null
+      if (visibleCoverage.value.has(id)) toggleCoverage(id)
+      uiStore.removeJob(id)
+    }
+  },
+)
+
 // Force privacy mode on for unauthenticated users in public-access mode
 watch(
   () => authStore.isReadOnly,

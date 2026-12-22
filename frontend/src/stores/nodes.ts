@@ -22,6 +22,18 @@ export const useNodesStore = defineStore('nodes', () => {
   const hardware = ref<HardwareProfile[]>([])
   const loading = ref(false)
 
+  const sseVersions = new Map<string, number>()   // id → latest SSE event, to drop stale fetches
+
+  function upsertNode(node: MeshNode) {
+    const idx = nodes.value.findIndex(n => n.id === node.id)
+    if (idx !== -1) nodes.value[idx] = node
+    else nodes.value.unshift(node)
+  }
+
+  function removeNode(id: string) {
+    nodes.value = nodes.value.filter(n => n.id !== id)
+  }
+
   async function fetchNodes() {
     loading.value = true
     try {
@@ -40,7 +52,7 @@ export const useNodesStore = defineStore('nodes', () => {
   async function createNode(payload: NodeCreate): Promise<MeshNode> {
     const res = await authFetch(`${BASE}/nodes/`, { method: 'POST', body: JSON.stringify(payload) })
     const node: MeshNode = await res.json()
-    nodes.value.unshift(node)
+    upsertNode(node)   // the SSE event may have added it already
     return node
   }
 
@@ -54,7 +66,7 @@ export const useNodesStore = defineStore('nodes', () => {
 
   async function deleteNode(id: string) {
     await authFetch(`${BASE}/nodes/${id}`, { method: 'DELETE' })
-    nodes.value = nodes.value.filter(n => n.id !== id)
+    removeNode(id)
   }
 
   async function triggerCoverage(id: string) {
@@ -92,17 +104,20 @@ export const useNodesStore = defineStore('nodes', () => {
   }
 
   function applySSEEvent(type: string, data: { id: string }) {
+    const version = (sseVersions.get(data.id) ?? 0) + 1
+    sseVersions.set(data.id, version)
+    const isLatest = () => sseVersions.get(data.id) === version
+    // Also sent when a node becomes someone else's draft
     if (type === 'node_deleted') {
-      nodes.value = nodes.value.filter(n => n.id !== data.id)
+      removeNode(data.id)
     } else if (type === 'node_created' || type === 'node_updated') {
       authFetch(`${BASE}/nodes/${data.id}`)
         .then(r => r.json())
-        .then((n: MeshNode) => {
-          const idx = nodes.value.findIndex(x => x.id === n.id)
-          if (idx !== -1) nodes.value[idx] = n
-          else nodes.value.unshift(n)
+        .then((n: MeshNode) => { if (isLatest()) upsertNode(n) })
+        .catch((err: Error) => {
+          // No longer visible to this user
+          if (isLatest() && err.message.startsWith('404')) removeNode(data.id)
         })
-        .catch(() => {})
     }
   }
 

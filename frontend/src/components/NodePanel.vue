@@ -126,7 +126,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, type Directive } from 'vue'
+import { ref, computed, watch, type Directive } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { HardwareProfile, MeshNode, NodeCreate, NodeUpdate } from '../types'
 import NodeForm from './NodeForm.vue'
@@ -202,6 +202,20 @@ const statusCounts = computed(() => {
   }
 })
 
+// The node being edited was deleted or became someone else's draft
+watch(
+  () => !!editingNode.value && !isListed(editingNode.value.id),
+  (gone) => {
+    if (!gone) return
+    onCancel()
+    uiStore.showToast(t('node.messages.edit_node_gone'), 'info')
+  },
+)
+
+function isListed(id: string) {
+  return props.nodes.some(n => n.id === id)
+}
+
 function addNew() {
   editingNode.value = null
   showForm.value = true
@@ -241,6 +255,7 @@ async function confirmDelete(id: string) {
   confirmDeleteId.value = null
   if (confirmTimeout) clearTimeout(confirmTimeout)
   openMenu.value = null
+  if (editingNode.value?.id === id) onCancel()
   await store.deleteNode(id)
 }
 
@@ -264,7 +279,7 @@ async function onCoverageClick(node: MeshNode, event: MouseEvent) {
       pollUntilReady(node.id)
     } catch (err) {
       console.error('[coverage] triggerCoverage failed for', node.name, err)
-      uiStore.showToast(t('node.messages.trigger_failed', { err }), 'danger')
+      if (isListed(node.id)) uiStore.showToast(t('node.messages.trigger_failed', { err }), 'danger')
     }
   } else if (node.coverage_status === 'processing') {
     console.log('[coverage] already processing', node.name)
@@ -287,7 +302,7 @@ async function recompute(node: MeshNode) {
     pollUntilReady(node.id)
   } catch (err) {
     console.error('[coverage] invalidateAndRecompute failed for', node.name, err)
-    uiStore.showToast(t('node.messages.recompute_failed', { err }), 'danger')
+    if (isListed(node.id)) uiStore.showToast(t('node.messages.recompute_failed', { err }), 'danger')
   }
 }
 
@@ -299,6 +314,10 @@ function pollUntilReady(id: string) {
     attempts++
     try {
       const status = await store.fetchCoverageStatus(id)
+      if (!isListed(id)) {
+        clearInterval(poll)
+        return
+      }
       console.log(`[coverage] poll #${attempts} for ${id}: status=${status}`)
       if (status === 'completed') {
         clearInterval(poll)

@@ -106,7 +106,8 @@
       "still_computing": "Coverage is still computing, please wait...",
       "recompute_failed": "Failed to recompute coverage: {err}",
       "comp_failed": "Coverage computation failed for this node",
-      "comp_timeout": "Coverage computation timed out"
+      "comp_timeout": "Coverage computation timed out",
+      "edit_node_gone": "The node you were editing is no longer available."
     }
   },
   "path": {

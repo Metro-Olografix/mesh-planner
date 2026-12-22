@@ -43,6 +43,10 @@ export const useUIStore = defineStore('ui', () => {
     }
   }
 
+  function removeJob(nodeId: string) {
+    jobs.value = jobs.value.filter(j => j.nodeId !== nodeId)
+  }
+
   function showToast(message: string, type: ToastType = 'info') {
     const id = ++toastId
     toasts.value.push({ id, message, type })
@@ -55,5 +59,5 @@ export const useUIStore = defineStore('ui', () => {
     toasts.value = toasts.value.filter(t => t.id !== id)
   }
 
-  return { sidebarTab, editingNodeId, showNodeForm, activity, jobs, toasts, privacyMode, privacyLocked, pushActivity, upsertJob, showToast, dismissToast, togglePrivacy }
+  return { sidebarTab, editingNodeId, showNodeForm, activity, jobs, toasts, privacyMode, privacyLocked, pushActivity, upsertJob, removeJob, showToast, dismissToast, togglePrivacy }
 })
