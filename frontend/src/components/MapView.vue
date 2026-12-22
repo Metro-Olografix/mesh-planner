@@ -15,10 +15,10 @@ import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import GeoRasterLayer from 'georaster-layer-for-leaflet'
 import parseGeoraster from 'georaster'
-import type { MeshNode, PathResult } from '../types'
+import type { HopInfo, MeshNode, PathResult } from '../types'
 import { useAuthStore } from '../stores/auth'
 import { useUIStore } from '../stores/ui'
-import { fuzzCoords, formatCoord } from '../utils/privacy'
+import { fuzzCoords } from '../utils/privacy'
 
 // We use custom divIcons for all markers so no default icon fix is needed
 
@@ -117,25 +117,56 @@ watch(
   () => [...props.visibleCoverage].sort().join(','),
   () => syncCoverage(),
 )
-watch(() => uiStore.privacyMode, () => { renderMarkers(); renderPath() })
+watch(() => [uiStore.privacyMode, uiStore.privacyLocked], () => { renderMarkers(); renderPath() })
+
+// ── Privacy ──────────────────────────────────────────────────────────────────
+
+/** Position to draw on the map: fuzzed in privacy mode. */
+function displayPos(lat: number, lon: number, id: string): L.LatLngTuple {
+  // Locked means public mode, where the server has already fuzzed the coordinates
+  if (!uiStore.privacyMode || uiStore.privacyLocked) return [lat, lon]
+  const pos = fuzzCoords(lat, lon, id)
+  return [pos.lat, pos.lon]
+}
+
+function nodePos(node: MeshNode) {
+  return displayPos(node.lat, node.lon, node.id)
+}
+
+function hopPos(hop: HopInfo) {
+  // A hop must share its node's offset, or the two markers would give two samples of one position
+  const id = hop.node_id ?? props.nodes.find(n => n.lat === hop.lat && n.lon === hop.lon)?.id
+  return displayPos(hop.lat, hop.lon, id ?? hop.name)
+}
 
 // ── Rendering ────────────────────────────────────────────────────────────────
+
+function el(tag: string, text = '') {
+  const element = document.createElement(tag)
+  element.textContent = text
+  return element
+}
+
+/** Popup built from DOM nodes: strings are added as text, never parsed as HTML. */
+function popupContent(...parts: (string | HTMLElement)[]) {
+  const content = document.createElement('div')
+  content.append(...parts)
+  return content
+}
 
 function renderMarkers() {
   if (!markersLayer) return
   markersLayer.clearLayers()
-  const privacy = uiStore.privacyMode
   for (const node of props.nodes) {
-    const pos = privacy ? fuzzCoords(node.lat, node.lon, node.id) : { lat: node.lat, lon: node.lon }
     const icon = node.status === 'deployed' ? deployedIcon : node.status === 'planned' ? plannedIcon : draftIcon
-    const marker = L.marker([pos.lat, pos.lon], { icon, alt: `${node.name} (${node.status})` })
-    marker.bindPopup(`
-      <strong>${node.name}</strong><br/>
-      ${node.hardware.name}<br/>
-      ${t('node.status.label')}: <em>${t(`node.status.${node.status}`)}</em><br/>
-      TX: ${node.hardware.tx_power_dbm} dBm &nbsp;|&nbsp; ${node.hardware.frequency_mhz} MHz
-      ${node.notes ? `<br/><small>${node.notes}</small>` : ''}
-    `)
+    const marker = L.marker(nodePos(node), { icon, alt: `${node.name} (${node.status})` })
+    marker.bindPopup(popupContent(
+      el('strong', node.name), el('br'),
+      node.hardware.name, el('br'),
+      `${t('node.status.label')}: `, el('em', t(`node.status.${node.status}`)), el('br'),
+      `TX: ${node.hardware.tx_power_dbm} dBm \u00a0|\u00a0 ${node.hardware.frequency_mhz} MHz`,
+      ...(node.notes ? [el('br'), el('small', node.notes)] : []),
+    ))
     marker.on('click', () => emit('nodeClick', node.id))
     markersLayer.addLayer(marker)
   }
@@ -146,15 +177,10 @@ function renderPath() {
   pathLayer.clearLayers()
   if (!props.pathResult?.found) return
 
-  const privacy = uiStore.privacyMode
-  const coords = props.pathResult.hops.map(h => {
-    const p = privacy ? fuzzCoords(h.lat, h.lon, h.node_id ?? h.name) : { lat: h.lat, lon: h.lon }
-    return [p.lat, p.lon] as L.LatLngTuple
-  })
+  const coords = props.pathResult.hops.map(hopPos)
   L.polyline(coords, { color: '#0d6efd', weight: 3, dashArray: '8 4' }).addTo(pathLayer)
 
   props.pathResult.hops.forEach((hop, i) => {
-    const pos = privacy ? fuzzCoords(hop.lat, hop.lon, hop.node_id ?? hop.name) : { lat: hop.lat, lon: hop.lon }
     const label = i === 0 ? 'A' : i === props.pathResult!.hops.length - 1 ? 'B' : `R${i}`
     const icon = L.divIcon({
       html: `<div style="background:#0d6efd;color:#fff;border-radius:50%;width:22px;height:22px;
@@ -165,8 +191,8 @@ function renderPath() {
       className: '',
     })
     const snrText = hop.snr_db !== null ? `${t('path.snr_to_next')}: ${hop.snr_db} dB` : ''
-    L.marker([pos.lat, pos.lon], { icon })
-      .bindPopup(`<strong>${hop.name}</strong>${snrText ? `<br/>${snrText}` : ''}`)
+    L.marker(coords[i], { icon })
+      .bindPopup(popupContent(el('strong', hop.name), ...(snrText ? [el('br'), snrText] : [])))
       .addTo(pathLayer)
   })
 }
@@ -212,6 +238,8 @@ async function loadRasterLayer(id: string) {
 
     // Abort if superseded during parse, or already added by another call
     if (loadTokens.get(id) !== myToken || rasterLayers.has(id)) return
+    // Toggled off, or its node removed, while loading
+    if (!props.visibleCoverage.has(id)) return
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const layer = new GeoRasterLayer({ georaster: gr, opacity: 0.65, noDataValue: 255, resolution: 256 } as any)
@@ -264,7 +292,7 @@ watch(() => props.ghostPosition, (pos) => {
 
 function fitNodes() {
   if (!map || props.nodes.length === 0) return
-  const bounds = L.latLngBounds(props.nodes.map(n => [n.lat, n.lon] as L.LatLngTuple))
+  const bounds = L.latLngBounds(props.nodes.map(nodePos))
   map.fitBounds(bounds, { padding: [40, 40], maxZoom: 14 })
 }
 
@@ -272,7 +300,7 @@ function centerOn(id: string) {
   if (!map) return
   const node = props.nodes.find(n => n.id === id)
   if (!node) return
-  map.setView([node.lat, node.lon], Math.max(map.getZoom(), 13))
+  map.setView(nodePos(node), Math.max(map.getZoom(), 13))
 }
 
 defineExpose({ fitNodes, centerOn })
