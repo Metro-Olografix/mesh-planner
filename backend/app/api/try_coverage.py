@@ -5,6 +5,7 @@ No auth, no persistence — GeoTIFF is returned directly in the response.
 
 import asyncio
 import io
+import ipaddress
 import logging
 import threading
 import time
@@ -34,7 +35,7 @@ _splat = Splat(
 )
 
 # ── Concurrency guard ────────────────────────────────────────────────────────
-# Limits simultaneous SPLAT! processes spawned by this endpoint.
+# Limits simultaneous SPLAT! processes and land-cover lookups of this endpoint.
 # NOTE: in-process only — does not coordinate across multiple workers/replicas.
 _semaphore = asyncio.Semaphore(settings.try_max_concurrent)
 
@@ -61,6 +62,69 @@ def _check_rate_limit(ip: str) -> None:
             )
         timestamps.append(now)
         _rate_buckets[ip] = timestamps
+
+
+# ── Client IP ────────────────────────────────────────────────────────────────
+_IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+_IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_trusted_proxies(value: str) -> list[_IPNetwork]:
+    networks = []
+    for entry in filter(None, (part.strip() for part in value.split(","))):
+        try:
+            networks.append(ipaddress.ip_network(entry))
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid TRUSTED_PROXIES entry {entry!r}, "
+                f"expected comma-separated IPs or CIDRs: {exc}"
+            ) from exc
+    return networks
+
+
+# Parsed at import time so that a bad value stops the application at startup
+_trusted_proxies = _parse_trusted_proxies(settings.trusted_proxies)
+
+
+def _parse_ip(value: str) -> _IPAddress | None:
+    """Parse an address, with or without a port. Returns None if malformed."""
+    value = value.strip()
+    if value.startswith("["):  # [IPv6] or [IPv6]:port
+        value = value[1:].partition("]")[0]
+    elif value.count(":") == 1:  # IPv4:port
+        value = value.partition(":")[0]
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    # Dual-stack sockets report IPv4 peers as ::ffff:a.b.c.d
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def _client_ip(request: Request) -> str:
+    """
+    Return the client address, using X-Forwarded-For only from trusted proxies.
+
+    Each proxy appends its peer to the header, so the chain is walked from right
+    to left up to the first untrusted address: everything before that is supplied
+    by the client.
+
+    uvicorn must run with --no-proxy-headers: otherwise it applies the header by
+    its own rules first, and request.client is no longer the direct peer.
+    """
+    peer = request.client.host if request.client else "unknown"
+    ip = _parse_ip(peer)
+    if ip is None:
+        return peer
+    chain = ",".join(request.headers.getlist("X-Forwarded-For")).split(",")
+    for entry in reversed([e for e in chain if e.strip()]):
+        if not any(ip in network for network in _trusted_proxies):
+            break
+        forwarded = _parse_ip(entry)
+        if forwarded is None:
+            break  # malformed: stay with the last address that is known
+        ip = forwarded
+    return str(ip)
 
 
 # ── Request model ────────────────────────────────────────────────────────────
@@ -93,13 +157,7 @@ async def try_simulate(
     GeoTIFF directly. No authentication or persistence required.
     Radius is capped at try_max_radius_km (default 3 km).
     """
-    # Honour X-Forwarded-For from a reverse proxy
-    forwarded = request.headers.get("X-Forwarded-For")
-    client_ip = (
-        forwarded.split(",")[0].strip()
-        if forwarded
-        else (request.client.host if request.client else "unknown")
-    )
+    client_ip = _client_ip(request)
     _check_rate_limit(client_ip)
 
     result = await db.execute(
@@ -109,7 +167,19 @@ async def try_simulate(
     if not hw:
         raise HTTPException(404, f"Hardware profile '{body.hardware_id}' not found")
 
-    clutter_m = resolve_clutter_height(body.environment, body.lat, body.lon)
+    tx_power = hw.tx_power_dbm
+    tx_gain = hw.default_antenna_gain_dbi
+    frequency = hw.frequency_mhz
+    sensitivity = hw.rx_sensitivity_dbm
+    # Return the pooled connection: waiting and simulating can take minutes
+    await db.close()
+
+    # The WorldCover lookup blocks, so it runs in a thread pool like SPLAT! below
+    loop = asyncio.get_running_loop()
+    async with _semaphore:
+        clutter_m = await loop.run_in_executor(
+            None, resolve_clutter_height, body.environment, body.lat, body.lon
+        )
     logger.info(
         "Try simulate: ip=%s hw=%s env=%s preset=%s → clutter=%.1fm",
         client_ip,
@@ -123,22 +193,21 @@ async def try_simulate(
         lat=body.lat,
         lon=body.lon,
         tx_height=max(body.height_m, 1.0),
-        tx_power=hw.tx_power_dbm,
-        tx_gain=hw.default_antenna_gain_dbi,
-        frequency_mhz=hw.frequency_mhz,
+        tx_power=tx_power,
+        tx_gain=tx_gain,
+        frequency_mhz=frequency,
         rx_height=1.5,
         rx_gain=2.0,
-        signal_threshold=hw.rx_sensitivity_dbm,
+        signal_threshold=sensitivity,
         clutter_height=clutter_m,
         radius=settings.try_max_radius_km * 1000,
         colormap="plasma",
-        min_dbm=hw.rx_sensitivity_dbm,
-        max_dbm=hw.rx_sensitivity_dbm + COVERAGE_DYNAMIC_RANGE_DB,
+        min_dbm=sensitivity,
+        max_dbm=sensitivity + COVERAGE_DYNAMIC_RANGE_DB,
         high_resolution=False,
     )
 
     async with _semaphore:
-        loop = asyncio.get_running_loop()
         try:
             geotiff = await loop.run_in_executor(None, _splat.coverage_prediction, req)
         except Exception as exc:

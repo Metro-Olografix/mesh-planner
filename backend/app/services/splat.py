@@ -428,11 +428,13 @@ class Splat:
         # Calculate ERP in Watts
         erp_watts = 10 ** ((tx_power + tx_gain - system_loss - 30) / 10)
         logger.debug(
-            f"Calculated ERP in Watts: {erp_watts:.2f} "
+            f"Calculated ERP in Watts: {erp_watts:.9f} "
             f"(tx_power={tx_power}, tx_gain={tx_gain}, system_loss={system_loss})"
         )
 
-        # Generate the content, maintaining the SPLAT! format
+        # Generate the content, maintaining the SPLAT! format. ERP needs enough
+        # decimals for low powers: SPLAT! treats 0 as "no ERP" and would output
+        # path loss instead of signal level.
         try:
             contents = (
                 f"{ground_dielectric:.3f}  ; Earth Dielectric Constant\n"
@@ -443,7 +445,7 @@ class Splat:
                 f"{polarization_map[polarization]}  ; Polarization\n"
                 f"{situation_fraction / 100.0:.2f} ; Fraction of situations\n"
                 f"{time_fraction / 100.0:.2f}  ; Fraction of time\n"
-                f"{erp_watts:.2f}  ; ERP in Watts\n"
+                f"{erp_watts:.9f}  ; ERP in Watts\n"
             )
             logger.debug(f"Generated .lrp file contents:\n{contents}")
             return contents.encode("utf-8")  # Return as bytes
