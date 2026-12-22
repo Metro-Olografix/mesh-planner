@@ -325,6 +325,8 @@ async function startSSE() {
   const token = await getAccessToken()
   const url = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events'
   evtSource = new EventSource(url)
+  // Events sent while disconnected are lost, so catch up on every (re)connection
+  evtSource.onopen = () => { nodesStore.fetchNodes().catch(() => {}) }
   evtSource.onmessage = (e) => {
     try {
       const { type, data } = JSON.parse(e.data)

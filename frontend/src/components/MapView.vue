@@ -17,8 +17,9 @@ import GeoRasterLayer from 'georaster-layer-for-leaflet'
 import parseGeoraster from 'georaster'
 import type { HopInfo, MeshNode, PathResult } from '../types'
 import { useAuthStore } from '../stores/auth'
+import { useNodesStore } from '../stores/nodes'
 import { useUIStore } from '../stores/ui'
-import { fuzzCoords } from '../utils/privacy'
+import { formatCoord, fuzzCoords, offsetsRevision } from '../utils/privacy'
 
 // We use custom divIcons for all markers so no default icon fix is needed
 
@@ -37,17 +38,20 @@ const emit = defineEmits<{
 }>()
 
 const authStore = useAuthStore()
+const nodesStore = useNodesStore()
 const uiStore = useUIStore()
 const { t } = useI18n()
 const mapEl = ref<HTMLElement>()
 let map: L.Map
 let markersLayer: L.LayerGroup
 let pathLayer: L.LayerGroup
+const rasters = new Map<string, any>()          // id → parsed raster, at its real position
 const rasterLayers = new Map<string, any>()     // id → active Leaflet layer on map
 const loadingIds = ref(new Set<string>())        // ids currently being fetched
 const isLoadingCoverage = computed(() => loadingIds.value.size > 0)
-const loadTokens = new Map<string, number>()    // id → generation counter for cancellation
+const loads = new Map<string, { version: number }>()   // id → load done or in flight
 let hasAutoFit = false
+let fittedView: { center: L.LatLng; zoom: number } | null = null   // last view set by fitNodes
 
 // ── Icons ───────────────────────────────────────────────────────────────────
 
@@ -114,10 +118,16 @@ watch(() => props.nodes, (nodes) => {
 watch(() => props.pathResult, renderPath, { deep: true })
 // Watch a serialized snapshot so Vue correctly detects Set mutations
 watch(
-  () => [...props.visibleCoverage].sort().join(','),
+  () => [...props.visibleCoverage].sort().map(id => `${id}:${rasterVersion(id)}`).join(','),
   () => syncCoverage(),
 )
-watch(() => [uiStore.privacyMode, uiStore.privacyLocked], () => { renderMarkers(); renderPath() })
+watch(() => [uiStore.privacyMode, uiStore.privacyLocked, offsetsRevision.value], () => {
+  renderMarkers()
+  renderPath()
+  for (const id of rasters.keys()) drawRaster(id)
+  updateGhostCoords()
+})
+watch(() => uiStore.privacyMode, (on) => { if (on) hideRealCenter() })
 
 // ── Privacy ──────────────────────────────────────────────────────────────────
 
@@ -197,64 +207,85 @@ function renderPath() {
   })
 }
 
+function rasterVersion(id: string) {
+  return nodesStore.rasterVersions[id] ?? 0
+}
+
 function syncCoverage() {
   if (!map) return
 
   const desired = new Set(props.visibleCoverage)
 
   // Remove layers and cancel any in-flight loads for ids no longer desired
-  for (const [id, layer] of rasterLayers) {
-    if (!desired.has(id)) {
-      map.removeLayer(layer)
-      rasterLayers.delete(id)
-      loadTokens.set(id, (loadTokens.get(id) ?? 0) + 1)
-    }
+  for (const id of new Set([...loads.keys(), ...rasterLayers.keys()])) {
+    if (desired.has(id)) continue
+    loads.delete(id)
+    loadingIds.value.delete(id)
+    rasters.delete(id)
+    rasterLayers.get(id)?.remove()
+    rasterLayers.delete(id)
   }
 
-  // Start a load for each desired id not already on map or in flight
+  // Load what is not on the map or in flight yet, or was recomputed since
   for (const id of desired) {
-    if (!rasterLayers.has(id) && !loadingIds.value.has(id)) {
-      loadRasterLayer(id)
-    }
+    if (loads.get(id)?.version !== rasterVersion(id)) loadRaster(id)
   }
 }
 
-async function loadRasterLayer(id: string) {
-  const myToken = (loadTokens.get(id) ?? 0) + 1
-  loadTokens.set(id, myToken)
+async function loadRaster(id: string) {
+  const load = { version: rasterVersion(id) }
+  loads.set(id, load)
+  const isSuperseded = () => loads.get(id) !== load
   loadingIds.value.add(id)
   try {
     const token = authStore.accessToken
     const res = await fetch(`/api/coverage/${id}/geotiff`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
-    if (!res.ok) return
-    const buf = await res.arrayBuffer()
-
-    // Abort if a newer request superseded this one
-    if (loadTokens.get(id) !== myToken) return
-
-    const gr = await parseGeoraster(buf)
-
-    // Abort if superseded during parse, or already added by another call
-    if (loadTokens.get(id) !== myToken || rasterLayers.has(id)) return
-    // Toggled off, or its node removed, while loading
-    if (!props.visibleCoverage.has(id)) return
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const layer = new GeoRasterLayer({ georaster: gr, opacity: 0.65, noDataValue: 255, resolution: 256 } as any)
-    layer.addTo(map)
-    rasterLayers.set(id, layer)
+    if (!res.ok) throw new Error(`${res.status}`)
+    const raster = await parseGeoraster(await res.arrayBuffer())
+    if (isSuperseded()) return
+    rasters.set(id, raster)
+    drawRaster(id)
   } catch {
-    // coverage not ready yet
+    // coverage not ready yet: allow another attempt
+    if (!isSuperseded()) loads.delete(id)
   } finally {
-    loadingIds.value.delete(id)
+    if (!loads.has(id) || !isSuperseded()) loadingIds.value.delete(id)
   }
+}
+
+/** Draw a loaded raster with the same offset as its node, replacing its current layer. */
+function drawRaster(id: string) {
+  const raster = rasters.get(id)
+  const [dLat, dLon] = displayPos(0, 0, id)
+  // Shift a copy, so that offsets never add up on the original
+  const shifted = Object.assign(Object.create(Object.getPrototypeOf(raster)), raster, {
+    xmin: raster.xmin + dLon,
+    xmax: raster.xmax + dLon,
+    ymin: raster.ymin + dLat,
+    ymax: raster.ymax + dLat,
+  })
+  // No caching: the library shares its tile cache between all layers, whatever their raster
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const layer = new GeoRasterLayer({ georaster: shifted, opacity: 0.65, noDataValue: 255, resolution: 256, caching: false } as any)
+  rasterLayers.get(id)?.remove()
+  layer.addTo(map)
+  rasterLayers.set(id, layer)
 }
 
 // ── Ghost marker ─────────────────────────────────────────────────────────────
 
 let ghostMarker: L.Marker | null = null
+const ghostCoords = el('small')
+ghostCoords.style.color = '#666'
+
+function updateGhostCoords() {
+  const pos = props.ghostPosition
+  if (!pos) return
+  ghostCoords.textContent =
+    `${formatCoord(pos.lat, uiStore.privacyMode)}, ${formatCoord(pos.lon, uiStore.privacyMode)}`
+}
 
 watch(() => props.ghostPosition, (pos) => {
   if (!map) return
@@ -264,25 +295,18 @@ watch(() => props.ghostPosition, (pos) => {
   }
   if (pos) {
     ghostMarker = L.marker([pos.lat, pos.lon], { icon: ghostIcon })
-    const coordText = `${pos.lat.toFixed(5)}, ${pos.lon.toFixed(5)}`
-    const isGuest = !authStore.isAuthenticated
-    const loginBtn = isGuest
-      ? `<br/><button
-           id="ghost-login-btn"
-           style="margin-top:6px;padding:4px 10px;font-size:.8rem;border:1px solid #0d6efd;
-                  background:#0d6efd;color:#fff;border-radius:4px;cursor:pointer">
-           ${t('map.login_to_save')}
-         </button>`
-      : ''
-    ghostMarker.bindPopup(
-      `<strong style="color:#333">${t('map.new_node_here')}</strong><br/><small style="color:#666">${coordText}</small>${loginBtn}`
-    )
-    if (isGuest) {
-      ghostMarker.on('popupopen', () => {
-        const btn = document.getElementById('ghost-login-btn')
-        btn?.addEventListener('click', () => emit('loginRequest'))
-      })
+    updateGhostCoords()
+    const title = el('strong', t('map.new_node_here'))
+    title.style.color = '#333'
+    const content = popupContent(title, el('br'), ghostCoords)
+    if (!authStore.isAuthenticated) {
+      const loginBtn = el('button', t('map.login_to_save'))
+      loginBtn.style.cssText = `margin-top:6px;padding:4px 10px;font-size:.8rem;border:1px solid #0d6efd;
+        background:#0d6efd;color:#fff;border-radius:4px;cursor:pointer`
+      loginBtn.addEventListener('click', () => emit('loginRequest'))
+      content.append(el('br'), loginBtn)
     }
+    ghostMarker.bindPopup(content)
     ghostMarker.addTo(map)
     ghostMarker.openPopup()
   }
@@ -293,7 +317,21 @@ watch(() => props.ghostPosition, (pos) => {
 function fitNodes() {
   if (!map || props.nodes.length === 0) return
   const bounds = L.latLngBounds(props.nodes.map(nodePos))
+  map.once('moveend', () => { fittedView = { center: map.getCenter(), zoom: map.getZoom() } })
   map.fitBounds(bounds, { padding: [40, 40], maxZoom: 14 })
+}
+
+/** When privacy is switched on, don't leave the view centred on real positions. */
+function hideRealCenter() {
+  if (!map || uiStore.privacyLocked) return
+  if (fittedView && map.getZoom() === fittedView.zoom && map.getCenter().equals(fittedView.center)) {
+    fitNodes()
+    return
+  }
+  const middle = map.getSize().divideBy(2)
+  const distance = (n: MeshNode) => map.latLngToContainerPoint([n.lat, n.lon]).distanceTo(middle)
+  const nearest = [...props.nodes].sort((a, b) => distance(a) - distance(b))[0]
+  if (nearest && distance(nearest) < 50) map.setView(nodePos(nearest), map.getZoom())
 }
 
 function centerOn(id: string) {

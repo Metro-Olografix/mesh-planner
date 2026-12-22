@@ -23,6 +23,13 @@ export const useUIStore = defineStore('ui', () => {
     if (activity.value.length > 50) activity.value.pop()
   }
 
+  /** Hide a node's name in past activity, except where it is the given public name. */
+  function forgetNodeName(nodeId: string, publicName?: string | null) {
+    for (const event of activity.value) {
+      if (event.data.id === nodeId && event.data.name !== publicName) event.data.name = ''
+    }
+  }
+
   function upsertJob(nodeId: string, nodeName: string, status: JobStatus) {
     const existing = jobs.value.find(j => j.nodeId === nodeId)
     if (existing) {
@@ -59,5 +66,5 @@ export const useUIStore = defineStore('ui', () => {
     toasts.value = toasts.value.filter(t => t.id !== id)
   }
 
-  return { sidebarTab, editingNodeId, showNodeForm, activity, jobs, toasts, privacyMode, privacyLocked, pushActivity, upsertJob, removeJob, showToast, dismissToast, togglePrivacy }
+  return { sidebarTab, editingNodeId, showNodeForm, activity, jobs, toasts, privacyMode, privacyLocked, pushActivity, forgetNodeName, upsertJob, removeJob, showToast, dismissToast, togglePrivacy }
 })

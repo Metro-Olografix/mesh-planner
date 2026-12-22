@@ -221,8 +221,9 @@ async function onCoverageReady(buf: ArrayBuffer) {
   loadingCoverage.value = true
   try {
     const gr = await parseGeoraster(buf)
+    // No caching: the library shares its tile cache between all layers, whatever their raster
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    rasterLayer = new GeoRasterLayer({ georaster: gr, opacity: 0.7, noDataValue: 255, resolution: 256 } as any)
+    rasterLayer = new GeoRasterLayer({ georaster: gr, opacity: 0.7, noDataValue: 255, resolution: 256, caching: false } as any)
     rasterLayer.addTo(map)
     // Derive zoom target from the simulation point + radius rather than the
     // GeoTIFF extent, which can span full terrain tiles and cause a zoom-out.
