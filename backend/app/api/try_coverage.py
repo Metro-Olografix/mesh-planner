@@ -109,10 +109,8 @@ def _client_ip(request: Request) -> str:
     to left up to the first untrusted address: everything before that is supplied
     by the client.
 
-    uvicorn applies the header itself for peers in FORWARDED_ALLOW_IPS (default:
-    127.0.0.1), with the same right-to-left rule; request.client is then already
-    the forwarded address and is checked here like any other peer. Setting
-    FORWARDED_ALLOW_IPS=* would make uvicorn accept any client-supplied value.
+    uvicorn must run with --no-proxy-headers: otherwise it applies the header by
+    its own rules first, and request.client is no longer the direct peer.
     """
     peer = request.client.host if request.client else "unknown"
     ip = _parse_ip(peer)
@@ -169,6 +167,13 @@ async def try_simulate(
     if not hw:
         raise HTTPException(404, f"Hardware profile '{body.hardware_id}' not found")
 
+    tx_power = hw.tx_power_dbm
+    tx_gain = hw.default_antenna_gain_dbi
+    frequency = hw.frequency_mhz
+    sensitivity = hw.rx_sensitivity_dbm
+    # Return the pooled connection: waiting and simulating can take minutes
+    await db.close()
+
     # The WorldCover lookup blocks, so it runs in a thread pool like SPLAT! below
     loop = asyncio.get_running_loop()
     async with _semaphore:
@@ -188,17 +193,17 @@ async def try_simulate(
         lat=body.lat,
         lon=body.lon,
         tx_height=max(body.height_m, 1.0),
-        tx_power=hw.tx_power_dbm,
-        tx_gain=hw.default_antenna_gain_dbi,
-        frequency_mhz=hw.frequency_mhz,
+        tx_power=tx_power,
+        tx_gain=tx_gain,
+        frequency_mhz=frequency,
         rx_height=1.5,
         rx_gain=2.0,
-        signal_threshold=hw.rx_sensitivity_dbm,
+        signal_threshold=sensitivity,
         clutter_height=clutter_m,
         radius=settings.try_max_radius_km * 1000,
         colormap="plasma",
-        min_dbm=hw.rx_sensitivity_dbm,
-        max_dbm=hw.rx_sensitivity_dbm + COVERAGE_DYNAMIC_RANGE_DB,
+        min_dbm=sensitivity,
+        max_dbm=sensitivity + COVERAGE_DYNAMIC_RANGE_DB,
         high_resolution=False,
     )
 
