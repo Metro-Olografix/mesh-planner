@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.models.node import NodeStatus
 
@@ -36,6 +36,8 @@ class NodeCreate(BaseModel):
 
 
 class NodeUpdate(BaseModel):
+    """Partial update: omitted fields are kept, an explicit null clears a field."""
+
     name: Optional[str] = None
     lat: Optional[float] = Field(None, ge=-90, le=90)
     lon: Optional[float] = Field(None, ge=-180, le=180)
@@ -48,6 +50,25 @@ class NodeUpdate(BaseModel):
     lora_preset: Optional[str] = None
     high_resolution: Optional[bool] = None
     notes: Optional[str] = None
+
+    @field_validator(
+        "name",
+        "lat",
+        "lon",
+        "height_m",
+        "status",
+        "hardware_id",
+        "sim_radius_km",
+        "environment",
+        "lora_preset",
+        "high_resolution",
+    )
+    @classmethod
+    def _reject_null(cls, value):
+        # Only runs for fields present in the request, not for the defaults
+        if value is None:
+            raise ValueError("must not be null")
+        return value
 
 
 class NodeOut(BaseModel):

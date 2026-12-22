@@ -1,0 +1,241 @@
+"""API tests for node CRUD: draft privacy, partial updates and events."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import event, select
+
+from app.models.coverage_cache import CoverageCache
+from app.models.node import Node
+from app.models.node_event import NodeEvent
+from app.services.sse import sse_manager
+
+pytestmark = pytest.mark.asyncio
+
+
+class Listeners:
+    """SSE clients of alice, bob and an anonymous visitor."""
+
+    def __init__(self):
+        self.queues = {s: sse_manager.connect(s) for s in ("alice", "bob", None)}
+
+    def drain(self) -> dict:
+        """Return the (type, name) pairs received by each client since last time."""
+        received = {}
+        for sub, q in self.queues.items():
+            msgs = [json.loads(q.get_nowait()) for _ in range(q.qsize())]
+            received[sub] = [(m["type"], m["data"]["name"]) for m in msgs]
+        return received
+
+
+@pytest.fixture
+def listeners():
+    result = Listeners()
+    yield result
+    for q in result.queues.values():
+        sse_manager.disconnect(q)
+
+
+@pytest.fixture
+def create(client, node_payload):
+    async def _create(**overrides) -> str:
+        resp = await client.post("/api/nodes/", json=node_payload(**overrides))
+        assert resp.status_code == 201, resp.text
+        return resp.json()["id"]
+
+    return _create
+
+
+@pytest.fixture
+def stored_events(session_factory):
+    async def _events() -> list[NodeEvent]:
+        async with session_factory() as db:
+            query = select(NodeEvent).order_by(NodeEvent.timestamp)
+            return list((await db.execute(query)).scalars())
+
+    return _events
+
+
+def everyone(*messages) -> dict:
+    return {sub: list(messages) for sub in ("alice", "bob", None)}
+
+
+def only_alice(*messages) -> dict:
+    return {"alice": list(messages), "bob": [], None: []}
+
+
+async def test_created_event_has_node_id(create, stored_events):
+    node_id = await create()
+    (stored,) = await stored_events()
+    assert stored.node_id == node_id
+
+
+async def test_draft_is_hidden_from_others(client, create):
+    draft, public = await create(status="draft"), await create()
+
+    async def listed() -> set[str]:
+        return {n["id"] for n in (await client.get("/api/nodes/")).json()}
+
+    assert await listed() == {draft, public}
+    client.user = "bob"
+    assert await listed() == {public}
+    assert (await client.get(f"/api/nodes/{draft}")).status_code == 404
+
+
+async def test_draft_is_hidden_from_anonymous(client, create, monkeypatch):
+    monkeypatch.setattr("app.config.settings.privacy_secret", "s" * 32)
+    draft, public = await create(status="draft"), await create()
+    client.user = None
+    assert [n["id"] for n in (await client.get("/api/nodes/")).json()] == [public]
+    assert (await client.get(f"/api/nodes/{draft}")).status_code == 404
+
+
+@pytest.mark.parametrize("method", ["PATCH", "DELETE"])
+@pytest.mark.parametrize("missing", [False, True])
+async def test_writing_someone_elses_draft_is_404_without_side_effects(
+    client, create, stored_events, listeners, monkeypatch, method, missing
+):
+    draft = await create(status="draft", name="secret")
+    listeners.drain()
+    display_name = AsyncMock(return_value="bob")
+    monkeypatch.setattr("app.api.nodes.get_display_name", display_name)
+
+    client.user = "bob"
+    target = uuid.uuid4() if missing else draft
+    body = {"name": "stolen", "status": "planned"} if method == "PATCH" else None
+    resp = await client.request(method, f"/api/nodes/{target}", json=body)
+    # Same answer as for an unknown node, so drafts cannot be probed
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Node not found"})
+    display_name.assert_not_awaited()
+    assert listeners.drain() == everyone()
+    assert len(await stored_events()) == 1
+
+    client.user = "alice"
+    node = (await client.get(f"/api/nodes/{draft}")).json()
+    assert (node["name"], node["status"]) == ("secret", "draft")
+
+
+async def test_only_creator_can_make_a_node_a_draft(client, create, listeners):
+    node_id = await create(name="tower")
+    listeners.drain()
+    client.user = "bob"
+    resp = await client.patch(
+        f"/api/nodes/{node_id}", json={"status": "draft", "name": "x"}
+    )
+    assert resp.status_code == 403
+    assert listeners.drain() == everyone()
+    assert (await client.get(f"/api/nodes/{node_id}")).json()["name"] == "tower"
+
+
+async def test_shared_nodes_stay_editable_by_any_user(client, create):
+    node_id = await create()
+    client.user = "bob"
+    resp = await client.patch(f"/api/nodes/{node_id}", json={"status": "deployed"})
+    assert (resp.status_code, resp.json()["status"]) == (200, "deployed")
+    assert (await client.delete(f"/api/nodes/{node_id}")).status_code == 204
+
+
+async def test_draft_events_are_private(client, create, stored_events, listeners):
+    draft = await create(status="draft", name="d")
+    assert listeners.drain() == only_alice(("node_created", "d"))
+    await client.patch(f"/api/nodes/{draft}", json={"notes": "n"})
+    assert listeners.drain() == only_alice(("node_updated", "d"))
+    await client.delete(f"/api/nodes/{draft}")
+    assert listeners.drain() == only_alice(("node_deleted", "d"))
+    assert [e.visible_to for e in await stored_events()] == ["alice"] * 3
+
+
+async def test_shared_node_events_are_public(client, create, stored_events, listeners):
+    node_id = await create(name="p")
+    await client.patch(f"/api/nodes/{node_id}", json={"notes": "n"})
+    await client.delete(f"/api/nodes/{node_id}")
+    assert listeners.drain() == everyone(
+        ("node_created", "p"), ("node_updated", "p"), ("node_deleted", "p")
+    )
+    assert [e.visible_to for e in await stored_events()] == [None] * 3
+
+
+@pytest.mark.parametrize("status", ["planned", "deployed"])
+async def test_node_vanishes_for_others_when_it_becomes_a_draft(
+    client, create, stored_events, listeners, status
+):
+    node_id = await create(status=status, name="old")
+    listeners.drain()
+    resp = await client.patch(
+        f"/api/nodes/{node_id}", json={"status": "draft", "name": "private"}
+    )
+    assert resp.status_code == 200
+    # Others learn neither that it is a draft now nor its new name
+    assert listeners.drain() == {
+        "alice": [("node_updated", "private")],
+        "bob": [("node_deleted", "old")],
+        None: [("node_deleted", "old")],
+    }
+    assert (await stored_events())[-1].visible_to == "alice"
+
+
+async def test_publishing_a_draft_is_public(client, create, stored_events, listeners):
+    draft = await create(status="draft", name="d")
+    listeners.drain()
+    await client.patch(f"/api/nodes/{draft}", json={"status": "planned"})
+    assert listeners.drain() == everyone(("node_updated", "d"))
+    assert [e.visible_to for e in await stored_events()] == ["alice", None]
+
+
+async def test_nullable_fields_can_be_cleared(client, create):
+    node_id = await create(notes="old", antenna_gain_dbi=5.0)
+    resp = await client.patch(f"/api/nodes/{node_id}", json={"notes": None})
+    assert (resp.json()["notes"], resp.json()["antenna_gain_dbi"]) == (None, 5.0)
+    resp = await client.patch(f"/api/nodes/{node_id}", json={"antenna_gain_dbi": None})
+    assert (resp.status_code, resp.json()["antenna_gain_dbi"]) == (200, None)
+
+
+async def test_null_is_rejected_for_every_not_null_field(client, create):
+    node_id = await create()
+    before = (await client.get(f"/api/nodes/{node_id}")).json()
+    server_managed = {"id", "created_by", "created_at", "updated_at"}
+    required = {
+        c.name for c in Node.__table__.columns if not c.nullable
+    } - server_managed
+    assert len(required) == 10
+    for field in required:
+        resp = await client.patch(f"/api/nodes/{node_id}", json={field: None})
+        assert resp.status_code == 422, field
+        assert resp.json()["detail"][0]["loc"] == ["body", field]
+    assert (await client.get(f"/api/nodes/{node_id}")).json() == before
+
+
+async def test_geotiff_is_never_loaded(client, create, session_factory):
+    node_id = await create()
+    async with session_factory() as db:
+        db.add(
+            CoverageCache(
+                node_id=uuid.UUID(node_id), status="completed", geotiff=b"blob"
+            )
+        )
+        await db.commit()
+        engine = db.bind.sync_engine
+
+    statements = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    url = f"/api/nodes/{node_id}"
+    assert (await client.get("/api/nodes/")).json()[0]["coverage_status"] == "completed"
+    assert (await client.get(url)).json()["coverage_status"] == "completed"
+    resp = await client.patch(url, json={"height_m": 9})
+    assert resp.json()["coverage_status"] == "invalidated"
+    async with session_factory() as db:
+        assert (await db.execute(select(CoverageCache.status))).scalar() == "completed"
+    assert (await client.delete(url)).status_code == 204
+
+    assert any("coverage_cache" in s for s in statements)
+    assert not [s for s in statements if "geotiff" in s]
+    async with session_factory() as db:
+        assert (await db.execute(select(CoverageCache.id))).first() is None

@@ -18,11 +18,20 @@ class SSEManager:
         self._subscribers.pop(q, None)
 
     async def broadcast(
-        self, event_type: str, data: dict, visible_to: str | None = None
+        self,
+        event_type: str,
+        data: dict,
+        visible_to: str | None = None,
+        exclude: str | None = None,
     ) -> None:
-        """Send an event to everyone, or only to visible_to when it is set."""
+        """Send an event to everyone, or only to visible_to when it is set.
+
+        Clients of the user given in exclude never receive it.
+        """
         payload = json.dumps({"type": event_type, "data": data})
         for q, user_sub in list(self._subscribers.items()):
+            if exclude is not None and user_sub == exclude:
+                continue
             if visible_to is None or user_sub == visible_to:
                 await q.put(payload)
 
