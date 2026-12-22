@@ -22,9 +22,12 @@ backend:
   service:
     port: 8000
   # Comma-separated IPs/CIDRs whose X-Forwarded-For is trusted for the /try rate limit.
-  # The default suits an in-cluster ingress. Narrow it to the ingress controller's pod CIDR
-  # when other hosts in these ranges can reach the backend, or when visitors have private
-  # addresses (LAN/VPN). Empty = use the direct peer address.
+  # The default suits an in-cluster ingress. Empty = use the direct peer address, which puts
+  # all visitors behind the ingress into one shared bucket.
+  # With the default, any other pod that can reach the backend directly can choose the address
+  # it is rate-limited by. Narrow this to the ingress controller's addresses if they are fixed
+  # or in their own range, or restrict access with a NetworkPolicy (example in the README).
+  # Also narrow it when visitors have private addresses (LAN/VPN).
   # No "*", hostnames, or CIDRs with host bits set: the backend refuses to start.
   trustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
   resources: {}

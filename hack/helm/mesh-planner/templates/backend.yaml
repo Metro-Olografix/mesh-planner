@@ -50,6 +50,9 @@ spec:
       app.kubernetes.io/component: backend
   template:
     metadata:
+      annotations:
+        # Restart the pods when the Secret changes
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: backend
