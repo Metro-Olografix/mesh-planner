@@ -3,6 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
+  "packageManager": "pnpm@10.34.10",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
@@ -16,8 +17,8 @@
     "leaflet": "^1.9.4",
     "oidc-client-ts": "^3.1.0",
     "pinia": "^2.3.1",
-    "vue": "^3.5.13",
-    "vue-i18n": "^9.14.5",
+    "vue": "^3.5.42",
+    "vue-i18n": "^11.4.29",
     "vue-router": "^4.5.0"
   },
   "devDependencies": {
@@ -25,19 +26,10 @@
     "@types/node": "^22.0.0",
     "@vitejs/plugin-vue": "^6.0.0",
     "typescript": "~5.7.2",
-    "vite": "^6.4.2",
-    "vue-tsc": "^2.2.8"
+    "vite": "^6.4.6",
+    "vue-tsc": "^3.4.0"
   },
   "overrides": {
-    "serialize-javascript": ">=6.0.2",
-    "braces": ">=3.0.3",
-    "micromatch": ">=4.0.8"
-  },
-  "pnpm": {
-    "overrides": {
-      "serialize-javascript": ">=6.0.2",
-      "braces": ">=3.0.3",
-      "micromatch": ">=4.0.8"
-    }
+    "webpack": "^5.105.0"
   }
 }
