@@ -20,12 +20,20 @@ spec:
         app.kubernetes.io/component: frontend
     spec:
       {{- include "mesh-planner.imagePullSecrets" . | nindent 6 }}
+      {{- with .Values.frontend.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: frontend
           image: {{ include "mesh-planner.image" .Values.frontend.image }}
           imagePullPolicy: {{ .Values.frontend.image.pullPolicy }}
+          {{- with .Values.frontend.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           ports:
-            - containerPort: {{ .Values.frontend.service.port }}
+            - containerPort: {{ .Values.frontend.containerPort }}
           env:
             - name: VITE_API_TARGET
               value: "http://{{ include "mesh-planner.name" . }}-backend:{{ .Values.backend.service.port }}"
@@ -34,10 +42,17 @@ spec:
                 secretKeyRef:
                   name: {{ include "mesh-planner.name" . }}-secrets
                   key: OIDC_CLIENT_ID
+          volumeMounts:
+            # nginx writes its pid and temp files here; the root filesystem is read-only
+            - name: tmp
+              mountPath: /tmp
           {{- if .Values.frontend.resources }}
           resources:
             {{- toYaml .Values.frontend.resources | nindent 12 }}
           {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -53,5 +68,5 @@ spec:
     app.kubernetes.io/component: frontend
   ports:
     - port: {{ .Values.frontend.service.port }}
-      targetPort: {{ .Values.frontend.service.port }}
+      targetPort: {{ .Values.frontend.containerPort }}
 {{- end }}

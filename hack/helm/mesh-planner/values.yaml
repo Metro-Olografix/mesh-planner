@@ -49,9 +49,24 @@ frontend:
     tag: latest
     pullPolicy: IfNotPresent
   replicaCount: 1
+  # Port nginx listens on inside the container (nginx-unprivileged uses 8080).
+  # Images built before this change listen on 80: set 80 if you pin one of them.
+  containerPort: 8080
   service:
     port: 80
   resources: {}
+  # Meets the "restricted" Pod Security profile
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 101
+    runAsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
 postgresql:
   image:
