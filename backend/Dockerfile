@@ -45,4 +45,5 @@ COPY backend/app/ app/
 COPY backend/alembic.ini .
 COPY backend/alembic/ alembic/
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# X-Forwarded-For is handled by the app alone (TRUSTED_PROXIES)
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
