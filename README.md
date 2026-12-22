@@ -233,7 +233,7 @@ Only IPs and strict CIDRs are accepted. `*`, hostnames, and CIDRs with host bits
 With the Helm default, **any other pod that can reach the backend directly can choose the address it is rate-limited by**, by sending its own `X-Forwarded-For`. To prevent this:
 
 - **Narrow `backend.trustedProxies`** to the ingress controller's addresses, if they are fixed or in their own range. The cluster's pod CIDR is usually shared by all pods, so narrowing to it does not exclude the others. Also narrow it when visitors have private addresses (LAN/VPN), because those would be treated as proxies.
-- **Or restrict access with a NetworkPolicy** (needs a CNI that enforces them), so that only the ingress controller reaches the backend. Adjust the namespace and release name:
+- **Or restrict access with a NetworkPolicy** (needs a CNI that enforces them), so that only the ingress controller reaches the backend. Adjust the namespaces, the release name and the controller labels to your installation:
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -252,6 +252,10 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+              app.kubernetes.io/component: controller
       ports:
         - port: 8000
 ```
