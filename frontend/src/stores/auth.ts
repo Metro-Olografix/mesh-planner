@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { type User } from 'oidc-client-ts'
-import { getUser, logout as authLogout, isPublicAccessEnabled } from '../auth'
+import { getUser, logout as authLogout, onUserLoaded, isPublicAccessEnabled } from '../auth'
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
@@ -29,6 +29,8 @@ export const useAuthStore = defineStore('auth', () => {
     await authLogout()
     user.value = null
   }
+
+  onUserLoaded(setUser)   // keep accessToken current when the token is renewed
 
   return { user, isAuthenticated, isReadOnly, username, accessToken, init, setUser, logout }
 })

@@ -176,7 +176,7 @@ import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '../stores/auth'
 import { useNodesStore } from '../stores/nodes'
 import { useUIStore } from '../stores/ui'
-import { getAccessToken, login, hasCustomLogo } from '../auth'
+import { getAccessToken, login, hasCustomLogo, onUserLoaded, onUserUnloaded } from '../auth'
 import { setLanguage } from '../i18n'
 import MapView from '../components/MapView.vue'
 import NodePanel from '../components/NodePanel.vue'
@@ -333,15 +333,42 @@ onMounted(async () => {
 
 // ── SSE ──────────────────────────────────────────────────────────────────────
 
+const MAX_RETRY_DELAY = 60_000
 let evtSource: EventSource | null = null
+let retryTimer: ReturnType<typeof setTimeout> | undefined
+let retryDelay = 1000
+let streamId = 0        // identifies the latest start, to cancel one still waiting for the token
+let unmounted = false
 
+function stopSSE() {
+  streamId++
+  clearTimeout(retryTimer)
+  evtSource?.close()
+  evtSource = null
+}
+
+/** Open the event stream with the current token, replacing any existing one. */
 async function startSSE() {
+  stopSSE()
+  if (unmounted) return
+  const id = streamId
   const token = await getAccessToken()
+  if (id !== streamId) return
   const url = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events'
-  evtSource = new EventSource(url)
+  const source = evtSource = new EventSource(url)
   // Events sent while disconnected are lost, so catch up on every (re)connection
-  evtSource.onopen = () => { nodesStore.fetchNodes().catch(() => {}) }
-  evtSource.onmessage = (e) => {
+  source.onopen = () => {
+    retryDelay = 1000
+    nodesStore.fetchNodes().catch(() => {})
+  }
+  source.onerror = () => {
+    // The browser retries lost connections by itself, but gives up if the server refuses
+    if (source !== evtSource || source.readyState !== EventSource.CLOSED) return
+    clearTimeout(retryTimer)
+    retryTimer = setTimeout(startSSE, retryDelay)
+    retryDelay = Math.min(retryDelay * 2, MAX_RETRY_DELAY)
+  }
+  source.onmessage = (e) => {
     try {
       const { type, data } = JSON.parse(e.data)
       if (type === 'coverage_updated') {
@@ -355,7 +382,14 @@ async function startSSE() {
   }
 }
 
-onUnmounted(() => evtSource?.close())
+// The token is part of the stream's URL, so a renewed one needs a new stream
+const unsubscribeAuth = [onUserLoaded(() => { startSSE() }), onUserUnloaded(stopSSE)]
+
+onUnmounted(() => {
+  unmounted = true
+  unsubscribeAuth.forEach(unsubscribe => unsubscribe())
+  stopSSE()
+})
 
 // ── Interactions ─────────────────────────────────────────────────────────────
 
